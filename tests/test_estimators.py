@@ -147,3 +147,37 @@ class TestEVTMonteCarlo:
         start = time.perf_counter()
         estimate_threshold(scores, 0.05)
         assert time.perf_counter() - start < 2.0
+
+
+class TestSaturatedScores:
+    """LLM yes/no scorers often saturate: point masses at the [0, 1] bounds.
+
+    Logit-space EVT maps exact 0/1 scores to spikes at +/- 16.1 (clipped at
+    1e-7). These tests pin the honest behavior: partial saturation
+    calibrates but the tail fit is flagged by the KS advisory; a fully tied
+    tail fails loudly instead of producing a silent garbage cutoff.
+    """
+
+    def test_evt_partial_saturation_calibrates_with_advisory(self):
+        rng = np.random.default_rng(71)
+        scores = np.concatenate([rng.uniform(0.0, 0.5, size=450), np.full(50, 1.0)])
+        result = estimate_threshold(scores, 0.05)
+        assert np.isfinite(result.threshold)
+        assert 0.0 < result.threshold <= 1.0
+        assert result.simulated_pfa == pytest.approx(0.05, abs=0.02)
+        # the GPD tail model cannot fit the boundary spike; the audit must say so
+        assert result.ks_pvalue < 0.05
+
+    def test_evt_fully_tied_tail_raises(self):
+        rng = np.random.default_rng(72)
+        scores = np.concatenate([rng.uniform(0.0, 0.2, size=425), np.full(75, 0.9)])
+        with pytest.raises(CalibrationError, match="degenerate tail"):
+            estimate_threshold(scores, 0.05)
+
+    def test_empirical_method_handles_saturation(self):
+        rng = np.random.default_rng(73)
+        scores = np.concatenate([rng.uniform(0.0, 0.5, size=450), np.full(50, 1.0)])
+        result = estimate_threshold(scores, 0.05, method="empirical")
+        # 10% of the mass sits at 1.0, so the 95th percentile is the boundary
+        assert result.threshold == pytest.approx(1.0)
+        assert result.simulated_pfa == pytest.approx(0.0, abs=1e-12)

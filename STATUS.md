@@ -13,7 +13,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | Version | 0.1.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **111 / 111 passing** (`pytest -v`, 4.0 s) |
+| Test suite | **116 / 116 passing** (`pytest -v`, 4.3 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -61,7 +61,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 ### Scoring harness
 - [x] `ScoreFn` contract: callable mapping a batch of texts to bounded `[0, 1]` scores (user composes model + adapter; cfar never loads models or inspects text)
 - [x] `calibrate_from_texts(scorers, h0_texts, h1_texts, ...)` — one call from raw texts to `CalibrationEvidence`; bare `ScoreFn` shortcut for single-route setups
-- [x] `compare_scorers(candidates, h0_texts, h1_texts, ...)` — calibrates every candidate on the same data under the same budget; ranks by mean H1 recall, then fewest advisories
+- [x] `compare_scorers(candidates, h0_texts, h1_texts, ...)` — calibrates every candidate on the same data under the same budget; ranks by mean H1 recall, then fewest advisories; pooled Wilson 95% CI on recall in `ScorerRanking` and the summary table (overlapping CIs = not distinguishable at that H1 sample size)
 - [x] `calibrate_from_dataset` / `compare_scorers_on_dataset` — labeled datasets accepted directly (path or records); schema validated and H0/H1 partitioned by label
 - [x] Prompt audit trail: `RouteArtifact.prompt` (manifest field, backward-compatible JSON); `calibrate_from_dataset(prompt=...)`, `compare_scorers_on_dataset(prompts={candidate: prompt})`, `MultiRouteCalibrator.calibrate(prompts={route: prompt})` — the threshold is only valid for the prompt that produced it, so changing the prompt makes the manifest visibly stale
 - [x] `ScorerComparison.best` / `.summary()` — winner access + fixed-width ASCII ranking table; each ranking carries the full `CalibrationEvidence`
@@ -74,6 +74,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 - [x] `beta_montecarlo` — Beta MLE fit (`floc=0, fscale=1`), KS GOF, MC quantile
 - [x] `evt_montecarlo` (default) — logit-space tail, GPD fit (`floc=0`), hybrid MC (empirical body + GPD tail), 0.80-quantile fallback for thin tails
 - [x] Degenerate-tail and constant-input guards (`CalibrationError` / `ValidationError`)
+- [x] Saturated-score behavior pinned by tests (LLM yes/no point masses at the [0, 1] bounds): partial saturation calibrates with the KS advisory firing on the misspecified tail; a fully tied tail raises `CalibrationError`; `empirical` returns the boundary quantile
 - [x] Fast bootstrap CI via closed-form PWM GPD estimator (`c = 2 - 1/tau`, scipy POT convention)
 - [x] Deterministic by default (`random_state=42`); accepts seed, `Generator`, or `None`
 
@@ -99,7 +100,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **111 passed, 0 failed, 0 warnings** (3.95 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **116 passed, 0 failed, 0 warnings** (4.25 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
 | `pip install -e .` | OK — metadata + src layout valid |
 | EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; simulated PFA = 0.050 |
 | Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; simulated PFA ≈ 0.05 |
@@ -141,6 +142,7 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 - Scoring harness (`src/cfar/harness.py`): `ScoreFn` contract, `calibrate_from_texts()` (texts + scorer → calibrated evidence in one call), `compare_scorers()` + `ScorerComparison` (rank candidate scorers by H1 recall at a fixed false-alarm budget). cfar still never loads models or inspects text — users compose their model with a cfar adapter into a `ScoreFn`, and the same callable runs offline and at runtime.
 - Labeled dataset support (`src/cfar/dataset.py` + harness entry points): cfar now receives datasets directly in the minimal `{"case", "label"}` schema — `DatasetRecord` / `validate_dataset()` / `load_dataset()` validate it (dependency-free; pydantic deliberately rejected to keep numpy + scipy only), and `calibrate_from_dataset()` / `compare_scorers_on_dataset()` partition H0 (benign) / H1 (signal) by label. Workflow roles (calibration / heldout / live / drift) are separate dataset files; the email demo ships four (`examples/data/emails_bills*.json`).
 - Prompt audit trail: the task description behind a scorer is an explicit, recorded input — `RouteArtifact.prompt` in the manifest (backward-compatible), `prompt=` on `calibrate_from_dataset()`, `prompts=` on `compare_scorers_on_dataset()` and `MultiRouteCalibrator.calibrate()`. The email demo now compares two prompts for the same embedder (detailed: recall 1.00; vague: 0.265) and records the winner's prompt in the manifest.
+- Readiness hardening: saturated-score tests pin the EVT behavior on LLM-style point masses at the score bounds; `ScorerRanking` carries a pooled Wilson 95% CI on recall (shown in the comparison table, with an explicit "overlapping CIs are not distinguishable" note); the summary budget line no longer overclaims ("PFA targeted on the fitted H0 model — check advisories"); README documents the Šidák independence assumption and positions cfar against conformal prediction.
 - New example `examples/email_bills.py`: zero-dependency end-to-end walkthrough (labeled JSON dataset → scorer comparison → calibration → runtime gate → drift check), driven by `examples/data/emails_bills.json` (1,106 records following the demo dataset schema `{"case", "label", "split"}` with calibration / heldout / live / drift splits; regenerable via `examples/make_email_dataset.py`; the JSON is cached under the gitignored `examples/data/`, following the repo's demo-data convention).
 - 23 new tests (102 total).
 

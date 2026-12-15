@@ -28,6 +28,16 @@ and nobody knows the resulting false-alarm rate.
 `cfar` inverts the question: *given the benign score distribution, where must
 the cutoff sit so that the false-alarm probability stays under budget?*
 
+### cfar vs. conformal prediction
+
+Conformal prediction gives distribution-free coverage guarantees for
+prediction sets and uncertainty bounds. cfar answers a different question:
+where must a **binary gate's cutoff** sit so that the false-alarm
+probability on benign traffic stays under an explicit budget — an
+extreme-tail quantile problem — and it wraps that in runtime gating, JSON
+manifests, and drift monitoring. The two are complementary: conformal for
+uncertainty sets, cfar for alarm budgets on decision thresholds.
+
 ## Architecture
 
 ```
@@ -113,8 +123,10 @@ evidence = calibrate_from_texts(
 )
 
 # or: evaluate several candidate scorers on the same data — every candidate
-# is calibrated under the same budget, so PFA is held by construction and
-# the ranking is driven by H1 recall (then fewest advisories)
+# is calibrated under the same budget, so the ranking is driven by H1
+# recall (then fewest advisories); the table includes a pooled Wilson 95%
+# CI on recall, since candidates whose intervals overlap are not
+# distinguishable at that H1 sample size
 comparison = compare_scorers(
     {"embedding": score_fn, "keywords": keyword_fn},
     h0_texts={"bills": benign_emails},
@@ -222,7 +234,11 @@ With `M` routes and a joint budget `system_pfa = α`, each route receives
 α_route = 1 − (1 − α)^(1/M)
 ```
 
-so the probability that *any* route raises a false alarm stays ≤ α.
+so the probability that *any* route raises a false alarm stays ≤ α. The
+Šidák split assumes false alarms are independent across routes; positively
+correlated scorers (same query, similar embedders) make the budget
+conservative — the true family-wise rate stays at or under budget — while
+strong negative correlation is not covered.
 
 ## Multi-tool queries
 

@@ -340,6 +340,17 @@ def calibrate_from_dataset(
     )
 
 
+def _wilson_ci(successes: float, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion (pooled successes/n)."""
+    if n <= 0:
+        return 0.0, 1.0
+    p = successes / n
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    half = z * np.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
 @dataclass
 class ScorerRanking:
     """One candidate's evaluation: evidence plus ranking metrics."""
@@ -348,6 +359,10 @@ class ScorerRanking:
     evidence: CalibrationEvidence
     mean_h1_recall: float
     """Mean H1 recall across routes that provided an H1 sample."""
+    recall_ci_low: float
+    """Lower bound of the pooled 95% Wilson interval on H1 recall."""
+    recall_ci_high: float
+    """Upper bound of the pooled 95% Wilson interval on H1 recall."""
     worst_h1_recall: float
     """Lowest per-route H1 recall — the weakest link of the candidate."""
     n_advisories: int
@@ -370,8 +385,8 @@ class ScorerComparison:
     def summary(self) -> str:
         """Fixed-width ASCII table of the ranking."""
         header = (
-            f"{'Candidate':<28} {'Mean Recall':>12} {'Worst Recall':>13} "
-            f"{'Advisories':>11}  Thresholds"
+            f"{'Candidate':<28} {'Mean Recall':>12} {'Recall 95% CI':<19} "
+            f"{'Worst Recall':>13} {'Advisories':>11}  Thresholds"
         )
         major = "=" * len(header)
         minor = "-" * len(header)
@@ -380,15 +395,18 @@ class ScorerComparison:
             thresholds = ", ".join(
                 f"{route}={gamma:.4f}" for route, gamma in ranking.evidence.thresholds.items()
             )
+            ci = f"[{ranking.recall_ci_low:.4f}, {ranking.recall_ci_high:.4f}]"
             lines.append(
-                f"{ranking.name:<28} {ranking.mean_h1_recall:>12.4f} "
+                f"{ranking.name:<28} {ranking.mean_h1_recall:>12.4f} {ci:<19} "
                 f"{ranking.worst_h1_recall:>13.4f} {ranking.n_advisories:>11d}  {thresholds}"
             )
         lines.append(minor)
         budget = self._budget_label()
         lines.append(
-            f"Budget: {budget} - PFA held by construction; "
-            "ranked by mean H1 recall, then fewest advisories"
+            f"Budget: {budget} - PFA targeted on the fitted H0 model "
+            "(check advisories); ranked by mean H1 recall, then fewest "
+            "advisories. Candidates whose recall CIs overlap are not "
+            "distinguishable at this H1 sample size."
         )
         return "\n".join(lines)
 
@@ -428,20 +446,29 @@ def _rank_candidates(
             tail_fraction=tail_fraction, random_state=random_state,
             prompts=None if candidate_prompts is None else candidate_prompts.get(name),
         )
-        recalls = [
-            artifact.h1_recall
-            for artifact in evidence.manifest.routes.values()
-            if artifact.h1_recall is not None
-        ]
+        successes = 0.0
+        n_h1 = 0
+        recalls: list[float] = []
+        for route, artifact in evidence.manifest.routes.items():
+            if artifact.h1_recall is None:
+                continue
+            h1_arr = evidence.h1_scores.get(route)
+            n = 0 if h1_arr is None else int(np.size(h1_arr))
+            successes += artifact.h1_recall * n
+            n_h1 += n
+            recalls.append(artifact.h1_recall)
         if not recalls:
             raise ValidationError(
                 f"candidate {name!r} produced no H1 recall; check h1 coverage"
             )
+        ci_low, ci_high = _wilson_ci(successes, n_h1)
         rankings.append(
             ScorerRanking(
                 name=str(name),
                 evidence=evidence,
                 mean_h1_recall=float(np.mean(recalls)),
+                recall_ci_low=ci_low,
+                recall_ci_high=ci_high,
                 worst_h1_recall=float(np.min(recalls)),
                 n_advisories=sum(len(items) for items in evidence.advisories.values()),
             )

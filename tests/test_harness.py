@@ -325,7 +325,30 @@ class TestCompareScorers:
         text = comparison.summary()
         assert "CFAR Scorer Comparison" in text
         assert "good" in text and "bad" in text
-        assert "Mean Recall" in text and "target_pfa" in text
+        assert "Mean Recall" in text and "Recall 95% CI" in text
+        assert "target_pfa" in text and "check advisories" in text
+
+    def test_recall_ci_brackets_estimate(self):
+        comparison = compare_scorers(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        for ranking in comparison.rankings:
+            assert 0.0 <= ranking.recall_ci_low <= ranking.mean_h1_recall
+            assert ranking.mean_h1_recall <= ranking.recall_ci_high <= 1.0
+
+    def test_recall_ci_separates_clear_candidates(self):
+        comparison = compare_scorers(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        by_name = {r.name: r for r in comparison.rankings}
+        # 300-sample H1: recall 1.00 vs 0.635 must be statistically separated
+        assert by_name["good"].recall_ci_low > by_name["bad"].recall_ci_high
 
     def test_multi_route_candidates(self):
         candidates = {
