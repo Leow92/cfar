@@ -136,6 +136,39 @@ class TestMultiRouteCalibrator:
             assert forbidden not in report
 
 
+class TestPromptRecording:
+    def test_prompt_recorded_per_route(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), prompts={"intent_router": "an intent query"}
+        )
+        assert evidence.manifest.routes["intent_router"].prompt == "an intent query"
+        assert evidence.manifest.routes["guardrail"].prompt is None
+
+    def test_prompt_manifest_roundtrip(self, tmp_path):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), prompts={"intent_router": "an intent query"}
+        )
+        loaded = CalibrationManifest.load(evidence.save_manifest(tmp_path / "m.json"))
+        assert loaded == evidence.manifest
+        assert loaded.routes["intent_router"].prompt == "an intent query"
+
+    def test_prompt_defaults_to_none(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
+        assert all(a.prompt is None for a in evidence.manifest.routes.values())
+
+    def test_unknown_route_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="absent from h0_scores"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                make_h0_scores(), prompts={"nope": "x"}
+            )
+
+    def test_empty_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="non-empty string"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                make_h0_scores(), prompts={"guardrail": "  "}
+            )
+
+
 class TestThresholdCalibrator:
     def test_single_route_calibration(self):
         evidence = ThresholdCalibrator(target_pfa=0.05).calibrate(

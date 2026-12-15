@@ -30,6 +30,13 @@ class RouteArtifact:
     h0_quantiles: list[float] = field(repr=False)
     """101-point percentile fingerprint ([0..100]) of the baseline H0 scores."""
     tail_params: dict[str, float]
+    prompt: str | None = None
+    """The task description / prompt behind the scorer, for the audit trail.
+
+    The calibrated threshold is only valid for the scoring configuration
+    that produced it — if the prompt changes, the manifest is stale and
+    must be recalibrated. Recording it makes that checkable.
+    """
 
 
 @dataclass
@@ -75,6 +82,9 @@ class CalibrationManifest:
                     tail_params={
                         str(k): float(v) for k, v in item.get("tail_params", {}).items()
                     },
+                    prompt=(
+                        None if item.get("prompt") is None else str(item["prompt"])
+                    ),
                 )
                 for name, item in data["routes"].items()
             }

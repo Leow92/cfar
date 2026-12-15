@@ -381,6 +381,8 @@ class MultiRouteCalibrator:
         self,
         h0_scores: Mapping[str, ArrayLike],
         h1_scores: Mapping[str, ArrayLike] | None = None,
+        *,
+        prompts: Mapping[str, str] | None = None,
     ) -> CalibrationEvidence:
         """Calibrate every route and return auditable :class:`CalibrationEvidence`.
 
@@ -388,6 +390,10 @@ class MultiRouteCalibrator:
             h0_scores: mapping of route name to its benign H0 score sample.
             h1_scores: optional mapping of route name to a signal (H1) sample;
                 routes may be omitted.
+            prompts: optional mapping of route name to the task description /
+                prompt behind its scorer; recorded in the manifest for the
+                audit trail (the threshold is only valid for the prompt that
+                produced it).
 
         Returns:
             :class:`CalibrationEvidence` with thresholds, advisories, manifest,
@@ -405,6 +411,21 @@ class MultiRouteCalibrator:
                 raise ValidationError(
                     f"h1_scores contains routes absent from h0_scores: {unknown}"
                 )
+        if prompts is not None:
+            if not isinstance(prompts, Mapping):
+                raise ValidationError(
+                    "prompts must be a mapping of route name to prompt"
+                )
+            unknown = sorted(set(prompts) - set(h0_scores))
+            if unknown:
+                raise ValidationError(
+                    f"prompts contains routes absent from h0_scores: {unknown}"
+                )
+            for route, prompt in prompts.items():
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise ValidationError(
+                        f"prompt for route {route!r} must be a non-empty string"
+                    )
         route_pfas = self._resolve_route_pfas(h0_scores)
         artifacts: dict[str, RouteArtifact] = {}
         advisories: dict[str, list[str]] = {}
@@ -442,6 +463,7 @@ class MultiRouteCalibrator:
                 h1_recall=h1_recall,
                 h0_quantiles=[float(v) for v in fingerprint],
                 tail_params=dict(result.tail_params),
+                prompt=None if prompts is None else prompts.get(route),
             )
             h0_arrays[route] = h0_arr
             h1_arrays[route] = h1_arr
