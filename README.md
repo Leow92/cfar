@@ -32,6 +32,9 @@ the cutoff sit so that the false-alarm probability stays under budget?*
 
 ```
 OFFLINE CALIBRATION
+  texts + ScoreFn ──────────▶ harness: calibrate_from_texts · compare_scorers
+      │   (optional: run your scorer over the datasets for you)
+      ▼
   raw model signals (logits / cosine similarities / token logprobs)
       │   adapters: from_logits · from_cosine · from_logprobs
       ▼
@@ -89,6 +92,103 @@ live_h0 = expit(rng.normal(0.0, 1.0, size=500))
 report = DriftMonitor.from_manifest("manifest.json").check("router", live_h0)
 print(report.drift_detected, report.ks_pvalue)
 ```
+
+## Scoring harness: texts in, threshold out
+
+Have texts rather than scores? Bring a `ScoreFn` — a callable mapping a batch
+of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
+let cfar run the loop. cfar still never loads models or inspects text; and
+because the same `ScoreFn` runs offline and at runtime, the cutoff can never
+drift from the scoring path that produced it.
+
+```python
+score_fn = lambda emails: from_cosine(model.encode(emails) @ desc_emb)
+
+# one call: score the datasets, calibrate, audit
+evidence = calibrate_from_texts(
+    {"bills": score_fn},
+    h0_texts={"bills": benign_emails},
+    h1_texts={"bills": bill_emails},
+    target_pfa=0.05,
+)
+
+# or: evaluate several candidate scorers on the same data — every candidate
+# is calibrated under the same budget, so PFA is held by construction and
+# the ranking is driven by H1 recall (then fewest advisories)
+comparison = compare_scorers(
+    {"embedding": score_fn, "keywords": keyword_fn},
+    h0_texts={"bills": benign_emails},
+    h1_texts={"bills": bill_emails},
+    target_pfa=0.05,
+)
+print(comparison.summary())
+best = comparison.best   # .name, .evidence, .mean_h1_recall, .n_advisories
+```
+
+Or skip the splitting entirely — hand cfar a labeled dataset (a JSON file
+path or records) and it validates the schema and partitions H0 (benign) /
+H1 (signal) by label itself:
+
+```python
+comparison = compare_scorers_on_dataset(
+    {"embedding": score_fn, "keywords": keyword_fn},
+    "emails.json", route="bills", signal_label="bill", target_pfa=0.05,
+)
+evidence = calibrate_from_dataset(
+    score_fn, "emails.json", route="bills", signal_label="bill", target_pfa=0.05,
+)
+```
+
+The task description ("prompt") shapes the score distribution, so the
+threshold is only valid for the prompt that produced it. Pass it explicitly
+and cfar records it in the manifest per route — change the prompt and the
+manifest is visibly stale:
+
+```python
+comparison = compare_scorers_on_dataset(
+    {"detailed prompt": fn_a, "vague prompt": fn_b},
+    "emails.json", route="bills", signal_label="bill",
+    prompts={"detailed prompt": desc_a, "vague prompt": desc_b},
+    target_pfa=0.05,
+)
+evidence = calibrate_from_dataset(
+    score_fn, "emails.json", route="bills", signal_label="bill",
+    prompt=desc, target_pfa=0.05,
+)
+# evidence.manifest.routes["bills"].prompt == desc
+```
+
+A bare `ScoreFn` is accepted as a shortcut when there is exactly one route.
+See `examples/email_bills.py` for a runnable end-to-end demo — labeled JSON
+dataset → scorer comparison → calibration → runtime gate → drift check —
+with no ML dependencies.
+
+### Demo dataset schema
+
+Datasets are a single JSON array of labeled records with exactly two fields:
+
+```json
+{"case": "Your invoice #48122 for $129.90 is due on March 15", "label": "bill"}
+```
+
+| field | meaning |
+|---|---|
+| `case` | the raw input exactly as the scorer sees it at runtime — an email here, a query for a router |
+| `label` | ground truth for the route: the signal class (`"bill"`) or benign H0 traffic (`"benign"`); drives the H0/H1 partition |
+
+Workflow roles — calibration data, held-out evaluation traffic, live
+monitoring samples — are separate dataset files, not extra fields.
+
+cfar receives this schema directly: `load_dataset(path)` /
+`validate_dataset(records)` validate it (raising `ValidationError` with the
+offending record index), and `calibrate_from_dataset()` /
+`compare_scorers_on_dataset()` consume it — records matching `signal_label`
+become the H1 sample, all others the H0 sample.
+
+The email demo ships four such files (`examples/data/emails_bills*.json`:
+calibration / heldout / live / drift), generated deterministically by
+`examples/make_email_dataset.py` on first run and cached under the
+gitignored `examples/data/`, like all demo data.
 
 ## Estimation methods
 
