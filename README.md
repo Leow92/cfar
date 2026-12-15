@@ -145,6 +145,10 @@ of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
 let cfar run the loop. Because the same `ScoreFn` runs offline and at runtime,
 the cutoff can never drift from the scoring path that produced it.
 
+The examples below use one concrete task — spotting bill emails — but the
+pattern is identical for any binary decision: route a query or answer
+inline, trip a guardrail, escalate a ticket, flag spam.
+
 ```python
 score_fn = lambda emails: from_cosine(model.encode(emails) @ desc_emb)
 
