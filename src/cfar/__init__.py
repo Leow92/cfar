@@ -8,8 +8,18 @@ __version__ = "0.1.0"
 
 from cfar.adapters import from_cosine, from_logits, from_logprobs
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator, ThresholdCalibrator
+from cfar.dataset import DatasetRecord, load_dataset, validate_dataset
 from cfar.exceptions import CFARError, CalibrationError, ValidationError
 from cfar.estimators import EstimationMethod, EstimationResult, estimate_threshold
+from cfar.harness import (
+    ScoreFn,
+    ScorerComparison,
+    ScorerRanking,
+    calibrate_from_dataset,
+    calibrate_from_texts,
+    compare_scorers,
+    compare_scorers_on_dataset,
+)
 from cfar.manifest import CalibrationManifest, RouteArtifact, RuntimeGate
 from cfar.monitor import DriftMonitor, DriftReport
 
@@ -30,6 +40,16 @@ __all__ = [
     "ThresholdCalibrator",
     "MultiRouteCalibrator",
     "DriftMonitor",
+    "DatasetRecord",
+    "validate_dataset",
+    "load_dataset",
+    "ScoreFn",
+    "calibrate_from_texts",
+    "calibrate_from_dataset",
+    "compare_scorers",
+    "compare_scorers_on_dataset",
+    "ScorerRanking",
+    "ScorerComparison",
     "DriftReport",
     "__version__",
 ]

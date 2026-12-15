@@ -1,0 +1,370 @@
+"""Tests for cfar.harness — text-dataset calibration and scorer comparison."""
+
+from __future__ import annotations
+
+import zlib
+
+import numpy as np
+import pytest
+from scipy.special import expit
+
+from cfar import (
+    MultiRouteCalibrator,
+    ValidationError,
+    calibrate_from_dataset,
+    calibrate_from_texts,
+    compare_scorers,
+    compare_scorers_on_dataset,
+)
+
+ROUTE = "bills"
+
+
+def benign_texts(n: int = 500) -> list[str]:
+    return [f"benign email number {i}" for i in range(n)]
+
+
+def bill_texts(n: int = 300) -> list[str]:
+    return [f"bill invoice payment due number {i}" for i in range(n)]
+
+
+def make_scorer(h0_loc: float, h1_loc: float) -> object:
+    """Deterministic scorer: seed from text content, H1 texts score higher."""
+
+    def score_fn(texts: list[str]) -> np.ndarray:
+        seed = zlib.crc32("".join(texts).encode("utf-8")) % (2**32)
+        rng = np.random.default_rng(seed)
+        loc = h1_loc if "bill" in texts[0] else h0_loc
+        return expit(rng.normal(loc, 1.0, size=len(texts)))
+
+    return score_fn
+
+
+def good_scorer() -> object:
+    return make_scorer(h0_loc=0.0, h1_loc=3.5)
+
+
+def bad_scorer() -> object:
+    return make_scorer(h0_loc=0.0, h1_loc=0.2)
+
+
+def datasets() -> dict[str, list[str]]:
+    return {ROUTE: benign_texts()}
+
+
+def h1_datasets() -> dict[str, list[str]]:
+    return {ROUTE: bill_texts()}
+
+
+class TestCalibrateFromTexts:
+    def test_single_route_bare_scorer(self):
+        evidence = calibrate_from_texts(
+            good_scorer(), datasets(), h1_texts=h1_datasets(), target_pfa=0.05
+        )
+        assert set(evidence.thresholds) == {ROUTE}
+        assert 0.0 < evidence.thresholds[ROUTE] < 1.0
+        artifact = evidence.manifest.routes[ROUTE]
+        assert artifact.h1_recall is not None and artifact.h1_recall > 0.90
+
+    def test_matches_score_level_calibration(self):
+        scorer = good_scorer()
+        h0_scores = scorer(datasets()[ROUTE])
+        h1_scores = scorer(h1_datasets()[ROUTE])
+        direct = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {ROUTE: h0_scores}, h1_scores={ROUTE: h1_scores}
+        )
+        via_harness = calibrate_from_texts(
+            {ROUTE: scorer}, datasets(), h1_texts=h1_datasets(), target_pfa=0.05
+        )
+        assert via_harness.thresholds[ROUTE] == pytest.approx(
+            direct.thresholds[ROUTE]
+        )
+
+    def test_multi_route_mapping(self):
+        scorers = {"a": good_scorer(), "b": good_scorer()}
+        h0 = {"a": benign_texts(), "b": [f"other benign email {i}" for i in range(500)]}
+        evidence = calibrate_from_texts(scorers, h0, system_pfa=0.05)
+        assert set(evidence.thresholds) == {"a", "b"}
+        assert evidence.manifest.system_pfa_budget == pytest.approx(0.05)
+
+    def test_bare_scorer_rejected_for_multiple_routes(self):
+        h0 = {"a": benign_texts(), "b": benign_texts()}
+        with pytest.raises(ValidationError, match="exactly one route"):
+            calibrate_from_texts(good_scorer(), h0, target_pfa=0.05)
+
+    def test_scorer_mapping_route_mismatch_rejected(self):
+        with pytest.raises(ValidationError, match="missing routes"):
+            calibrate_from_texts({"a": good_scorer()}, datasets(), target_pfa=0.05)
+        with pytest.raises(ValidationError, match="absent from h0_texts"):
+            calibrate_from_texts(
+                {ROUTE: good_scorer(), "extra": good_scorer()},
+                datasets(),
+                target_pfa=0.05,
+            )
+
+    def test_scorer_output_length_mismatch_rejected(self):
+        def wrong_length(texts: list[str]) -> np.ndarray:
+            return np.zeros(len(texts) - 1)
+
+        with pytest.raises(ValidationError, match="returned 499 scores"):
+            calibrate_from_texts(wrong_length, datasets(), target_pfa=0.05)
+
+    def test_scorer_output_must_be_1d(self):
+        def wrong_shape(texts: list[str]) -> np.ndarray:
+            return np.zeros((len(texts), 2))
+
+        with pytest.raises(ValidationError, match="1-D"):
+            calibrate_from_texts(wrong_shape, datasets(), target_pfa=0.05)
+
+    def test_failing_scorer_wrapped_in_validation_error(self):
+        def boom(texts: list[str]) -> np.ndarray:
+            raise RuntimeError("model not loaded")
+
+        with pytest.raises(ValidationError, match="failed on route"):
+            calibrate_from_texts(boom, datasets(), target_pfa=0.05)
+
+    def test_single_string_text_sample_rejected(self):
+        with pytest.raises(ValidationError, match="single text"):
+            calibrate_from_texts(
+                good_scorer(), {ROUTE: "one email"}, target_pfa=0.05
+            )
+
+    def test_empty_text_sample_rejected(self):
+        with pytest.raises(ValidationError, match="must not be empty"):
+            calibrate_from_texts(good_scorer(), {ROUTE: []}, target_pfa=0.05)
+
+    def test_h1_unknown_route_rejected(self):
+        with pytest.raises(ValidationError, match="absent from h0_texts"):
+            calibrate_from_texts(
+                good_scorer(), datasets(), h1_texts={"other": bill_texts()},
+                target_pfa=0.05,
+            )
+
+    def test_budget_arguments_forwarded(self):
+        with pytest.raises(ValidationError):
+            calibrate_from_texts(good_scorer(), datasets())
+        with pytest.raises(ValidationError):
+            calibrate_from_texts(
+                good_scorer(), datasets(), target_pfa=0.05, system_pfa=0.05
+            )
+
+
+def dataset_records(
+    n_benign: int = 500, n_bill: int = 300
+) -> list[dict[str, str]]:
+    records = [
+        {"case": text, "label": "benign"} for text in benign_texts(n_benign)
+    ]
+    records += [
+        {"case": text, "label": "bill"} for text in bill_texts(n_bill)
+    ]
+    return records
+
+
+class TestCalibrateFromDataset:
+    def test_matches_text_level_calibration(self):
+        scorer = good_scorer()
+        records = dataset_records()
+        via_dataset = calibrate_from_dataset(
+            scorer, records, route=ROUTE, signal_label="bill", target_pfa=0.05
+        )
+        via_texts = calibrate_from_texts(
+            {ROUTE: scorer},
+            {ROUTE: benign_texts()},
+            h1_texts={ROUTE: bill_texts()},
+            target_pfa=0.05,
+        )
+        assert via_dataset.thresholds[ROUTE] == pytest.approx(
+            via_texts.thresholds[ROUTE]
+        )
+        assert via_dataset.manifest.routes[ROUTE].h1_recall is not None
+
+    def test_h1_optional(self):
+        records = [{"case": text, "label": "benign"} for text in benign_texts()]
+        evidence = calibrate_from_dataset(
+            good_scorer(), records, route=ROUTE, signal_label="bill",
+            target_pfa=0.05,
+        )
+        assert evidence.manifest.routes[ROUTE].h1_recall is None
+
+    def test_loads_from_json_path(self, tmp_path):
+        import json
+
+        path = tmp_path / "dataset.json"
+        path.write_text(json.dumps(dataset_records()), encoding="utf-8")
+        evidence = calibrate_from_dataset(
+            good_scorer(), path, route=ROUTE, signal_label="bill",
+            target_pfa=0.05,
+        )
+        assert 0.0 < evidence.thresholds[ROUTE] < 1.0
+
+    def test_no_benign_records_rejected(self):
+        records = [{"case": text, "label": "bill"} for text in bill_texts()]
+        with pytest.raises(ValidationError, match="no benign"):
+            calibrate_from_dataset(
+                good_scorer(), records, route=ROUTE, signal_label="bill",
+                target_pfa=0.05,
+            )
+
+    def test_malformed_record_rejected(self):
+        records = dataset_records(n_benign=100, n_bill=60)
+        records.append({"case": "x", "label": "bill", "split": "calibration"})
+        with pytest.raises(ValidationError, match="record"):
+            calibrate_from_dataset(
+                good_scorer(), records, route=ROUTE, signal_label="bill",
+                target_pfa=0.05,
+            )
+
+    def test_prompt_recorded_in_manifest(self):
+        evidence = calibrate_from_dataset(
+            good_scorer(), dataset_records(), route=ROUTE,
+            signal_label="bill", prompt="an email about a bill",
+            target_pfa=0.05,
+        )
+        assert evidence.manifest.routes[ROUTE].prompt == "an email about a bill"
+
+    def test_prompt_defaults_to_none(self):
+        evidence = calibrate_from_dataset(
+            good_scorer(), dataset_records(n_benign=100, n_bill=60),
+            route=ROUTE, signal_label="bill", target_pfa=0.05,
+        )
+        assert evidence.manifest.routes[ROUTE].prompt is None
+
+    def test_route_and_signal_label_validated(self):
+        records = dataset_records(n_benign=100, n_bill=60)
+        with pytest.raises(ValidationError, match="route"):
+            calibrate_from_dataset(
+                good_scorer(), records, route="  ", signal_label="bill",
+                target_pfa=0.05,
+            )
+        with pytest.raises(ValidationError, match="signal_label"):
+            calibrate_from_dataset(
+                good_scorer(), records, route=ROUTE, signal_label="",
+                target_pfa=0.05,
+            )
+
+
+class TestCompareScorersOnDataset:
+    def test_ranks_good_scorer_first(self):
+        comparison = compare_scorers_on_dataset(
+            {"bad": bad_scorer(), "good": good_scorer()},
+            dataset_records(),
+            route=ROUTE,
+            signal_label="bill",
+            target_pfa=0.05,
+        )
+        assert [r.name for r in comparison.rankings] == ["good", "bad"]
+        assert set(comparison.best.evidence.thresholds) == {ROUTE}
+
+    def test_no_signal_records_rejected(self):
+        records = [{"case": text, "label": "benign"} for text in benign_texts()]
+        with pytest.raises(ValidationError, match="no signal"):
+            compare_scorers_on_dataset(
+                {"good": good_scorer()}, records, route=ROUTE,
+                signal_label="bill", target_pfa=0.05,
+            )
+
+    def test_candidate_prompts_recorded(self):
+        comparison = compare_scorers_on_dataset(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            dataset_records(), route=ROUTE, signal_label="bill",
+            prompts={"good": "prompt G"}, target_pfa=0.05,
+        )
+        by_name = {r.name: r for r in comparison.rankings}
+        assert by_name["good"].evidence.manifest.routes[ROUTE].prompt == "prompt G"
+        assert by_name["bad"].evidence.manifest.routes[ROUTE].prompt is None
+
+    def test_unknown_candidate_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="unknown candidates"):
+            compare_scorers_on_dataset(
+                {"good": good_scorer()}, dataset_records(n_benign=100, n_bill=60),
+                route=ROUTE, signal_label="bill",
+                prompts={"missing": "x"}, target_pfa=0.05,
+            )
+
+    def test_non_callable_candidate_rejected(self):
+        with pytest.raises(ValidationError, match="bare ScoreFn"):
+            compare_scorers_on_dataset(
+                {"not a scorer": "nope"}, dataset_records(n_benign=100, n_bill=60),
+                route=ROUTE, signal_label="bill", target_pfa=0.05,
+            )
+
+
+
+
+class TestCompareScorers:
+    def test_ranks_good_scorer_first(self):
+        comparison = compare_scorers(
+            {"bad": bad_scorer(), "good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        assert [r.name for r in comparison.rankings] == ["good", "bad"]
+        assert comparison.best.name == "good"
+        assert comparison.best.mean_h1_recall > comparison.rankings[1].mean_h1_recall
+
+    def test_pfa_held_by_construction(self):
+        comparison = compare_scorers(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        for ranking in comparison.rankings:
+            artifact = ranking.evidence.manifest.routes[ROUTE]
+            assert artifact.simulated_pfa == pytest.approx(0.05, abs=0.01)
+
+    def test_summary_table(self):
+        comparison = compare_scorers(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        text = comparison.summary()
+        assert "CFAR Scorer Comparison" in text
+        assert "good" in text and "bad" in text
+        assert "Mean Recall" in text and "target_pfa" in text
+
+    def test_multi_route_candidates(self):
+        candidates = {
+            "pair": {"a": good_scorer(), "b": good_scorer()},
+        }
+        h0 = {"a": benign_texts(), "b": [f"other benign email {i}" for i in range(500)]}
+        h1 = {"a": bill_texts(), "b": bill_texts()}
+        comparison = compare_scorers(
+            candidates, h0, h1_texts=h1, system_pfa=0.05
+        )
+        ranking = comparison.best
+        assert set(ranking.evidence.thresholds) == {"a", "b"}
+        assert ranking.worst_h1_recall <= ranking.mean_h1_recall
+
+    def test_h1_required(self):
+        with pytest.raises(ValidationError, match="requires h1_texts"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=None, target_pfa=0.05
+            )
+
+    def test_empty_candidates_rejected(self):
+        with pytest.raises(ValidationError, match="non-empty"):
+            compare_scorers({}, datasets(), h1_texts=h1_datasets(), target_pfa=0.05)
+
+    def test_candidate_route_mismatch_rejected(self):
+        with pytest.raises(ValidationError, match="missing routes"):
+            compare_scorers(
+                {"good": {"wrong": good_scorer()}},
+                datasets(),
+                h1_texts=h1_datasets(),
+                target_pfa=0.05,
+            )
+
+    def test_advisory_count_reported(self):
+        comparison = compare_scorers(
+            {"bad": bad_scorer(), "good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        by_name = {r.name: r for r in comparison.rankings}
+        assert by_name["bad"].n_advisories > by_name["good"].n_advisories
