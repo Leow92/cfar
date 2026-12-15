@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-14** · Package version: **0.1.0** · Overall status: **complete, all tests green, validated on real models**
+> Last updated: **2026-12-14** · Package version: **0.2.0** · Overall status: **complete, all tests green, validated on real models**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,7 +10,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.1.0 |
+| Version | 0.2.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
 | Test suite | **116 / 116 passing** (`pytest -v`, 4.3 s) |
@@ -138,7 +138,7 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 
 ## Changelog
 
-### Unreleased
+### 0.2.0 — 2026-12-14
 - Scoring harness (`src/cfar/harness.py`): `ScoreFn` contract, `calibrate_from_texts()` (texts + scorer → calibrated evidence in one call), `compare_scorers()` + `ScorerComparison` (rank candidate scorers by H1 recall at a fixed false-alarm budget). cfar still never loads models or inspects text — users compose their model with a cfar adapter into a `ScoreFn`, and the same callable runs offline and at runtime.
 - Labeled dataset support (`src/cfar/dataset.py` + harness entry points): cfar now receives datasets directly in the minimal `{"case", "label"}` schema — `DatasetRecord` / `validate_dataset()` / `load_dataset()` validate it (dependency-free; pydantic deliberately rejected to keep numpy + scipy only), and `calibrate_from_dataset()` / `compare_scorers_on_dataset()` partition H0 (benign) / H1 (signal) by label. Workflow roles (calibration / heldout / live / drift) are separate dataset files; the email demo ships four (`examples/data/emails_bills*.json`).
 - Prompt audit trail: the task description behind a scorer is an explicit, recorded input — `RouteArtifact.prompt` in the manifest (backward-compatible), `prompt=` on `calibrate_from_dataset()`, `prompts=` on `compare_scorers_on_dataset()` and `MultiRouteCalibrator.calibrate()`. The email demo now compares two prompts for the same embedder (detailed: recall 1.00; vague: 0.265) and records the winner's prompt in the manifest.
