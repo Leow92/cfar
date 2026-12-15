@@ -1,22 +1,22 @@
 # cfar — Constant False Alarm Rate gating for AI systems
 
-`cfar` is a zero-bloat, model-agnostic statistical calibration and runtime
-gating library for AI agent orchestrators, semantic routers, and guardrails.
-It replaces arbitrary confidence thresholds (`if score > 0.75`) with cutoffs
-γ derived from the distribution of benign / near-miss (H0) scores, each
-carrying an explicit, testable probability of false alarm (PFA).
+`cfar` calibrates and operates decision thresholds for AI systems — agent
+orchestrators, semantic routers, guardrails, binary classifiers. You give
+it the score distribution of your benign traffic and a false-alarm budget;
+it gives you the cutoff, the audit trail, the runtime gate, and the drift
+alarm.
 
 - Runtime dependencies: `numpy` + `scipy`. Nothing else.
-- Operates on 1-D arrays of bounded `[0, 1]` confidence scores — zero PII,
-  zero text touch.
-- Deterministic calibration (seeded `np.random.default_rng`), JSON manifests,
-  self-contained HTML/SVG audit reports.
+- Model-agnostic: cfar never loads models and never touches text or PII —
+  it operates on bounded `[0, 1]` confidence scores.
+- Deterministic calibration (seeded), JSON manifests, self-contained
+  HTML/SVG audit reports.
 
 ## The problem
 
-Production agent stacks gate on magic numbers. A `0.75` cutoff means nothing
-statistically: it varies per model, per prompt template, and per score scale,
-and nobody knows the resulting false-alarm rate.
+Production stacks gate on magic numbers. `if score > 0.75` means nothing
+statistically: the right cutoff varies per model, per prompt template, and
+per score scale — and nobody knows the resulting false-alarm rate.
 
 | hand-tuned threshold | cfar cutoff |
 |---|---|
@@ -25,20 +25,55 @@ and nobody knows the resulting false-alarm rate.
 | no alarm budget | Šidák-corrected system-wide PFA budget |
 | silent degradation | KS + Wasserstein drift monitoring |
 
-`cfar` inverts the question: *given the benign score distribution, where must
-the cutoff sit so that the false-alarm probability stays under budget?*
+**The question cfar answers:** *given the benign score distribution and a
+false-alarm budget, where must the cutoff sit?*
 
-### cfar vs. conformal prediction
+## What you get
 
-Conformal prediction gives distribution-free coverage guarantees for
-prediction sets and uncertainty bounds. cfar answers a different question:
-where must a **binary gate's cutoff** sit so that the false-alarm
-probability on benign traffic stays under an explicit budget — an
-extreme-tail quantile problem — and it wraps that in runtime gating, JSON
-manifests, and drift monitoring. The two are complementary: conformal for
-uncertainty sets, cfar for alarm budgets on decision thresholds.
+| deliverable | API |
+|---|---|
+| Per-route cutoff γ with a 95% bootstrap CI, simulated PFA, and a goodness-of-fit check | `MultiRouteCalibrator`, `calibrate_from_texts`, `calibrate_from_dataset` |
+| A system-wide false-alarm budget split across routes (Šidák FWER) | `system_pfa=0.05` |
+| Scorer / prompt comparison on the same data at the same budget, ranked by H1 recall with Wilson 95% CIs | `compare_scorers`, `compare_scorers_on_dataset` |
+| A JSON manifest + self-contained HTML audit report (threshold, CI, prompt, H0 fingerprint) | `evidence.save_manifest()`, `evidence.export_report()` |
+| A microsecond runtime gate over the calibrated thresholds | `RuntimeGate.evaluate()` |
+| Drift detection of live benign traffic against the calibrated fingerprint | `DriftMonitor.check()` |
 
-## Architecture
+## What cfar is not
+
+- **Not a model library.** You compose your model + task description into
+  a `ScoreFn` (or pass raw scores); cfar never loads models or inspects
+  text.
+- **Not a scorer fixer.** cfar holds the false-alarm budget exactly and
+  *measures* how well a scorer separates signal from benign traffic (H1
+  recall + advisories). A weak scorer is reported, not repaired — the fix
+  is a better prompt or model, and `compare_scorers` tells you which.
+- **Not conformal prediction.** Conformal gives distribution-free coverage
+  guarantees for prediction sets and uncertainty bounds; cfar solves the
+  binary-gate question — an extreme-tail quantile of the benign
+  distribution under an explicit alarm budget — and wraps it in runtime
+  gating, manifests, and drift monitoring. Complementary, not competing.
+- **Not magic.** Calibration needs a benign (H0) sample of at least 30
+  scores per route, and an optional signal (H1) sample for the recall
+  check. Saturated or fully tied score tails fail loudly
+  (`CalibrationError`) instead of producing a silent garbage cutoff.
+
+## How it works
+
+Five steps, each a small API:
+
+1. **Bring a scorer** — your model + task description wrapped in a
+   `ScoreFn`, e.g. `lambda texts: from_cosine(model.encode(texts) @ desc_emb)`
+   (or skip this and pass raw scores directly).
+2. **Compare candidates** *(optional)* — prompts, models, or heuristics on
+   the same data under the same budget; the ranking tells you whether the
+   prompt must change or only the threshold.
+3. **Calibrate** — one call turns the benign/signal samples into γ, CI,
+   PFA, advisories, and a manifest (with the prompt recorded).
+4. **Gate** — `RuntimeGate.evaluate()` returns every triggered route,
+   ranked; lookup is a pre-cached dict access.
+5. **Monitor** — `DriftMonitor.check()` compares live benign traffic to
+   the calibrated fingerprint; flagged drift means recalibrate.
 
 ```
 OFFLINE CALIBRATION
@@ -107,9 +142,8 @@ print(report.drift_detected, report.ks_pvalue)
 
 Have texts rather than scores? Bring a `ScoreFn` — a callable mapping a batch
 of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
-let cfar run the loop. cfar still never loads models or inspects text; and
-because the same `ScoreFn` runs offline and at runtime, the cutoff can never
-drift from the scoring path that produced it.
+let cfar run the loop. Because the same `ScoreFn` runs offline and at runtime,
+the cutoff can never drift from the scoring path that produced it.
 
 ```python
 score_fn = lambda emails: from_cosine(model.encode(emails) @ desc_emb)

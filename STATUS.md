@@ -37,7 +37,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `tests/` (6 files) | done | 105 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset |
 | `examples/` (3 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); plus `email_bills.py` — zero-dependency end-to-end walkthrough (compare → calibrate → gate → drift) |
 | `pyproject.toml` | done | Metadata, deps, `pythonpath=["src"]` for pytest |
-| `README.md` | done | Problem statement, ASCII architecture, quickstart |
+| `README.md` | done | PRD-style README: problem, deliverables ("what you get"), non-goals ("what cfar is not"), 5-step workflow, ASCII architecture, quickstart, harness/dataset/schema/estimator references |
 | `LICENSE` | done | Full Apache-2.0 text |
 
 ---
