@@ -1,0 +1,11 @@
+You are the router of a bank assistant. Given the user query, decide whether the tool below must be called to answer it.
+
+Available tools:
+{% for name, description in tools.items() %}
+- {{ name }}: {{ description }}
+{% endfor %}
+Tool under evaluation: {{ tool_name }}
+User query: {{ query }}
+
+Question: does this query require the specific capability of the {{ tool_name }} tool? If it needs a different tool, a personal account action, or no tool at all, the answer is no.
+Answer yes or no.

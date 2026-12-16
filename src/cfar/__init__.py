@@ -14,6 +14,7 @@ from cfar.estimators import EstimationMethod, EstimationResult, estimate_thresho
 from cfar.harness import (
     ScoreFn,
     ScorerComparison,
+    ScorerFailure,
     ScorerRanking,
     calibrate_from_dataset,
     calibrate_from_texts,
@@ -50,6 +51,7 @@ __all__ = [
     "compare_scorers_on_dataset",
     "ScorerRanking",
     "ScorerComparison",
+    "ScorerFailure",
     "DriftReport",
     "__version__",
 ]

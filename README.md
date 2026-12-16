@@ -12,51 +12,177 @@ alarm.
 - Deterministic calibration (seeded), JSON manifests, self-contained
   HTML/SVG audit reports.
 
-## The problem
+## Installation
 
-Production stacks gate on magic numbers. `if score > 0.75` means nothing
-statistically: the right cutoff varies per model, per prompt template, and
-per score scale — and nobody knows the resulting false-alarm rate.
+```bash
+pip install cfar        # from PyPI (once published)
+pip install -e .        # from a source checkout
+```
 
-| hand-tuned threshold | cfar cutoff |
+Requires Python >= 3.10, `numpy >= 1.24`, `scipy >= 1.10`.
+`python -m cfar --help` prints the usage map from any terminal.
+
+## Three ways in
+
+Everything reduces to one question: *given the benign (H0) score
+distribution and a false-alarm budget, where must the cutoff sit?* Pick
+the entry level that matches what you already have:
+
+| level | entry point | you bring | cfar does |
+|---|---|---|---|
+| **1. raw scores** | `MultiRouteCalibrator(system_pfa=0.05).calibrate(h0)` | score arrays, e.g. `{"route": [...]}` | γ, CI, PFA, manifest |
+| **2. texts + scorer** | `calibrate_from_texts(scorers, h0_texts, ...)` | texts + a `ScoreFn` | runs your scorer over the texts, then level 1 |
+| **3. labeled dataset** | `calibrate_from_dataset(scorer, "data.json", route=..., signal_label=...)` | a `{"case", "label"}` JSON file + `ScoreFn` | validates the schema, partitions H0/H1 by label, then level 2 |
+
+The only hard requirements at every level: **an H0 sample of at least 30
+scores per route, and a budget** (`target_pfa` per route, or `system_pfa`
+split across routes). Everything else is an optional layer:
+
+- **H1 (signal) samples are optional** — γ is derived from H0 alone. H1
+  only measures recall, and powers the comparison ranking.
+- **Prompts are optional audit trail** — pass `prompt=` / `prompts=` and
+  cfar records them in the manifest per route; the threshold is only
+  valid for the prompt that produced it.
+- **Comparisons work at any level** — `compare_scorers` (texts) and
+  `compare_scorers_on_dataset` (dataset) calibrate every candidate under
+  the same budget and rank them by H1 recall with Wilson 95% CIs.
+- **Runtime is always the same two objects** — `RuntimeGate.evaluate()`
+  over the manifest's thresholds, `DriftMonitor.check()` over its H0
+  fingerprint.
+
+## Quickstart — the two-call floor
+
+Raw scores; no texts, no model, no dataset, no prompt.
+
+```python
+import numpy as np
+from scipy.special import expit
+from cfar import MultiRouteCalibrator, RuntimeGate, DriftMonitor
+
+rng = np.random.default_rng(0)
+
+# 1. Collect bounded [0, 1] confidence scores per route (H0 = benign traffic).
+h0 = {
+    "router": expit(rng.normal(0.0, 1.0, size=5000)),    # e.g. via from_logits(...)
+    "guard":  expit(rng.normal(-0.3, 1.0, size=5000)),   # e.g. via from_cosine(...)
+}
+h1 = {"router": expit(rng.normal(3.5, 1.0, size=2000))}  # optional signal sample
+
+# 2. Calibrate cutoffs under a 5% system-wide false-alarm budget (Šidák FWER).
+evidence = MultiRouteCalibrator(system_pfa=0.05).calibrate(h0, h1_scores=h1)
+print(evidence.summary())
+evidence.save_manifest("manifest.json")
+evidence.export_report("audit_report.html")   # self-contained HTML + inline SVG
+
+# 3. Gate at runtime — no magic numbers.
+gate = RuntimeGate.from_manifest("manifest.json")
+triggered = gate.evaluate({"router": 0.91, "guard": 0.12}, min_margin=0.05)
+
+# 4. Monitor the benign score distribution for drift.
+live_h0 = expit(rng.normal(0.0, 1.0, size=500))
+report = DriftMonitor.from_manifest("manifest.json").check("router", live_h0)
+print(report.drift_detected, report.ks_pvalue)
+```
+
+## Texts in: the scoring harness
+
+Have texts rather than scores? Bring a `ScoreFn` — a callable mapping a batch
+of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
+let cfar run the loop. Because the same `ScoreFn` runs offline and at runtime,
+the cutoff can never drift from the scoring path that produced it.
+
+The examples below use one concrete task — spotting bill emails — but the
+pattern is identical for any binary decision: route a query or answer
+inline, trip a guardrail, escalate a ticket, flag spam.
+
+```python
+score_fn = lambda emails: from_cosine(model.encode(emails) @ desc_emb)
+
+# one call: score the datasets, calibrate, audit
+evidence = calibrate_from_texts(
+    {"bills": score_fn},
+    h0_texts={"bills": benign_emails},
+    h1_texts={"bills": bill_emails},
+    target_pfa=0.05,
+)
+
+# or: evaluate several candidate scorers on the same data — every candidate
+# is calibrated under the same budget, so the ranking is driven by H1
+# recall (then fewest advisories); the table includes a pooled Wilson 95%
+# CI on recall, since candidates whose intervals overlap are not
+# distinguishable at that H1 sample size
+comparison = compare_scorers(
+    {"embedding": score_fn, "keywords": keyword_fn},
+    h0_texts={"bills": benign_emails},
+    h1_texts={"bills": bill_emails},
+    target_pfa=0.05,
+)
+print(comparison.summary())
+best = comparison.best   # .name, .evidence, .mean_h1_recall, .n_advisories
+```
+
+The task description ("prompt") shapes the score distribution, so the
+threshold is only valid for the prompt that produced it. Pass it explicitly
+and cfar records it in the manifest per route — change the prompt and the
+manifest is visibly stale:
+
+```python
+comparison = compare_scorers_on_dataset(
+    {"detailed prompt": fn_a, "vague prompt": fn_b},
+    "emails.json", route="bills", signal_label="bill",
+    prompts={"detailed prompt": desc_a, "vague prompt": desc_b},
+    target_pfa=0.05,
+)
+evidence = calibrate_from_dataset(
+    score_fn, "emails.json", route="bills", signal_label="bill",
+    prompt=desc, target_pfa=0.05,
+)
+# evidence.manifest.routes["bills"].prompt == desc
+```
+
+A bare `ScoreFn` is accepted as a shortcut when there is exactly one route.
+See `examples/email_bills.py` for a runnable end-to-end demo — labeled JSON
+dataset → scorer comparison → calibration → runtime gate → drift check —
+with no ML dependencies.
+
+## Datasets in
+
+Datasets are a single JSON array of labeled records with exactly two fields:
+
+```json
+{"case": "Your invoice #48122 for $129.90 is due on March 15", "label": "bill"}
+```
+
+| field | meaning |
 |---|---|
-| no statistical meaning | `P(score > γ \| H0) ≈ target PFA` |
-| per-model folklore | calibrated from your own benign traffic |
-| no alarm budget | Šidák-corrected system-wide PFA budget |
-| silent degradation | KS + Wasserstein drift monitoring |
+| `case` | the raw input exactly as the scorer sees it at runtime — an email here, a query for a router |
+| `label` | ground truth for the route: the signal class (`"bill"`) or benign H0 traffic (`"benign"`); drives the H0/H1 partition |
 
-**The question cfar answers:** *given the benign score distribution and a
-false-alarm budget, where must the cutoff sit?*
+Workflow roles — calibration data, held-out evaluation traffic, live
+monitoring samples — are separate dataset files, not extra fields.
 
-## What you get
+cfar receives this schema directly: `load_dataset(path)` /
+`validate_dataset(records)` validate it (raising `ValidationError` with the
+offending record index), and `calibrate_from_dataset()` /
+`compare_scorers_on_dataset()` consume it — records matching `signal_label`
+become the H1 sample, all others the H0 sample.
+
+The email demo ships four such files (`examples/data/emails_bills*.json`:
+calibration / heldout / live / drift), generated deterministically by
+`examples/make_email_dataset.py` on first run and cached under the
+gitignored `examples/data/`, like all demo data.
+
+## API map
 
 | deliverable | API |
 |---|---|
 | Per-route cutoff γ with a 95% bootstrap CI, simulated PFA, and a goodness-of-fit check | `MultiRouteCalibrator`, `calibrate_from_texts`, `calibrate_from_dataset` |
 | A system-wide false-alarm budget split across routes (Šidák FWER) | `system_pfa=0.05` |
 | Scorer / prompt comparison on the same data at the same budget, ranked by H1 recall with Wilson 95% CIs | `compare_scorers`, `compare_scorers_on_dataset` |
+| Scorer validation: degenerate channels (constant or fully tied benign scores) fail loudly, and a candidate that cannot be calibrated is reported with its reason instead of aborting the comparison | `CalibrationError`, `ScorerComparison.failures` |
 | A JSON manifest + self-contained HTML audit report (threshold, CI, prompt, H0 fingerprint) | `evidence.save_manifest()`, `evidence.export_report()` |
 | A microsecond runtime gate over the calibrated thresholds | `RuntimeGate.evaluate()` |
 | Drift detection of live benign traffic against the calibrated fingerprint | `DriftMonitor.check()` |
-
-## What cfar is not
-
-- **Not a model library.** You compose your model + task description into
-  a `ScoreFn` (or pass raw scores); cfar never loads models or inspects
-  text.
-- **Not a scorer fixer.** cfar holds the false-alarm budget exactly and
-  *measures* how well a scorer separates signal from benign traffic (H1
-  recall + advisories). A weak scorer is reported, not repaired — the fix
-  is a better prompt or model, and `compare_scorers` tells you which.
-- **Not conformal prediction.** Conformal gives distribution-free coverage
-  guarantees for prediction sets and uncertainty bounds; cfar solves the
-  binary-gate question — an extreme-tail quantile of the benign
-  distribution under an explicit alarm budget — and wraps it in runtime
-  gating, manifests, and drift monitoring. Complementary, not competing.
-- **Not magic.** Calibration needs a benign (H0) sample of at least 30
-  scores per route, and an optional signal (H1) sample for the recall
-  check. Saturated or fully tied score tails fail loudly
-  (`CalibrationError`) instead of producing a silent garbage cutoff.
 
 ## How it works
 
@@ -96,149 +222,6 @@ RUNTIME
   live scores ─────▶ RuntimeGate.evaluate() ──▶ triggered routes (score > γ, ranked, margin-filtered)
   live H0 sample ──▶ DriftMonitor.check() ────▶ DriftReport (two-sample KS + Wasserstein)
 ```
-
-## Installation
-
-```bash
-pip install cfar        # from PyPI (once published)
-pip install -e .        # from a source checkout
-```
-
-Requires Python >= 3.10, `numpy >= 1.24`, `scipy >= 1.10`.
-
-## Quickstart
-
-```python
-import numpy as np
-from scipy.special import expit
-from cfar import MultiRouteCalibrator, RuntimeGate, DriftMonitor
-
-rng = np.random.default_rng(0)
-
-# 1. Collect bounded [0, 1] confidence scores per route (H0 = benign traffic).
-h0 = {
-    "router": expit(rng.normal(0.0, 1.0, size=5000)),    # e.g. via from_logits(...)
-    "guard":  expit(rng.normal(-0.3, 1.0, size=5000)),   # e.g. via from_cosine(...)
-}
-h1 = {"router": expit(rng.normal(3.5, 1.0, size=2000))}  # optional signal sample
-
-# 2. Calibrate cutoffs under a 5% system-wide false-alarm budget (Šidák FWER).
-evidence = MultiRouteCalibrator(system_pfa=0.05).calibrate(h0, h1_scores=h1)
-print(evidence.summary())
-evidence.save_manifest("manifest.json")
-evidence.export_report("audit_report.html")   # self-contained HTML + inline SVG
-
-# 3. Gate at runtime — no magic numbers.
-gate = RuntimeGate.from_manifest("manifest.json")
-triggered = gate.evaluate({"router": 0.91, "guard": 0.12}, min_margin=0.05)
-
-# 4. Monitor the benign score distribution for drift.
-live_h0 = expit(rng.normal(0.0, 1.0, size=500))
-report = DriftMonitor.from_manifest("manifest.json").check("router", live_h0)
-print(report.drift_detected, report.ks_pvalue)
-```
-
-## Scoring harness: texts in, threshold out
-
-Have texts rather than scores? Bring a `ScoreFn` — a callable mapping a batch
-of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
-let cfar run the loop. Because the same `ScoreFn` runs offline and at runtime,
-the cutoff can never drift from the scoring path that produced it.
-
-The examples below use one concrete task — spotting bill emails — but the
-pattern is identical for any binary decision: route a query or answer
-inline, trip a guardrail, escalate a ticket, flag spam.
-
-```python
-score_fn = lambda emails: from_cosine(model.encode(emails) @ desc_emb)
-
-# one call: score the datasets, calibrate, audit
-evidence = calibrate_from_texts(
-    {"bills": score_fn},
-    h0_texts={"bills": benign_emails},
-    h1_texts={"bills": bill_emails},
-    target_pfa=0.05,
-)
-
-# or: evaluate several candidate scorers on the same data — every candidate
-# is calibrated under the same budget, so the ranking is driven by H1
-# recall (then fewest advisories); the table includes a pooled Wilson 95%
-# CI on recall, since candidates whose intervals overlap are not
-# distinguishable at that H1 sample size
-comparison = compare_scorers(
-    {"embedding": score_fn, "keywords": keyword_fn},
-    h0_texts={"bills": benign_emails},
-    h1_texts={"bills": bill_emails},
-    target_pfa=0.05,
-)
-print(comparison.summary())
-best = comparison.best   # .name, .evidence, .mean_h1_recall, .n_advisories
-```
-
-Or skip the splitting entirely — hand cfar a labeled dataset (a JSON file
-path or records) and it validates the schema and partitions H0 (benign) /
-H1 (signal) by label itself:
-
-```python
-comparison = compare_scorers_on_dataset(
-    {"embedding": score_fn, "keywords": keyword_fn},
-    "emails.json", route="bills", signal_label="bill", target_pfa=0.05,
-)
-evidence = calibrate_from_dataset(
-    score_fn, "emails.json", route="bills", signal_label="bill", target_pfa=0.05,
-)
-```
-
-The task description ("prompt") shapes the score distribution, so the
-threshold is only valid for the prompt that produced it. Pass it explicitly
-and cfar records it in the manifest per route — change the prompt and the
-manifest is visibly stale:
-
-```python
-comparison = compare_scorers_on_dataset(
-    {"detailed prompt": fn_a, "vague prompt": fn_b},
-    "emails.json", route="bills", signal_label="bill",
-    prompts={"detailed prompt": desc_a, "vague prompt": desc_b},
-    target_pfa=0.05,
-)
-evidence = calibrate_from_dataset(
-    score_fn, "emails.json", route="bills", signal_label="bill",
-    prompt=desc, target_pfa=0.05,
-)
-# evidence.manifest.routes["bills"].prompt == desc
-```
-
-A bare `ScoreFn` is accepted as a shortcut when there is exactly one route.
-See `examples/email_bills.py` for a runnable end-to-end demo — labeled JSON
-dataset → scorer comparison → calibration → runtime gate → drift check —
-with no ML dependencies.
-
-### Demo dataset schema
-
-Datasets are a single JSON array of labeled records with exactly two fields:
-
-```json
-{"case": "Your invoice #48122 for $129.90 is due on March 15", "label": "bill"}
-```
-
-| field | meaning |
-|---|---|
-| `case` | the raw input exactly as the scorer sees it at runtime — an email here, a query for a router |
-| `label` | ground truth for the route: the signal class (`"bill"`) or benign H0 traffic (`"benign"`); drives the H0/H1 partition |
-
-Workflow roles — calibration data, held-out evaluation traffic, live
-monitoring samples — are separate dataset files, not extra fields.
-
-cfar receives this schema directly: `load_dataset(path)` /
-`validate_dataset(records)` validate it (raising `ValidationError` with the
-offending record index), and `calibrate_from_dataset()` /
-`compare_scorers_on_dataset()` consume it — records matching `signal_label`
-become the H1 sample, all others the H0 sample.
-
-The email demo ships four such files (`examples/data/emails_bills*.json`:
-calibration / heldout / live / drift), generated deterministically by
-`examples/make_email_dataset.py` on first run and cached under the
-gitignored `examples/data/`, like all demo data.
 
 ## Estimation methods
 
@@ -313,6 +296,33 @@ scores = from_cosine(cosine_sims)                # (s + 1) / 2, clipped to [0, 1
 scores = from_logprobs(logprobs_2d)              # exp(mean(logprob)) per sequence
 ```
 
+## What cfar needs from a scorer
+
+A `ScoreFn` must emit **graded** confidence: a benign (H0) sample with
+enough distinct values near the cutoff that its (1 − α) quantile is pinned.
+cfar is agnostic about where the scores come from, but the channels are
+not equal:
+
+| channel | graded? | notes |
+|---|---|---|
+| decision-model probability head | yes | ideal — trained for exactly this |
+| classifier sigmoid / softmax | yes | ideal |
+| embedding cosine similarity | yes | ideal |
+| LLM token logprobs | yes | the model's native uncertainty |
+| LLM verbalized self-rating | weak | overconfident and polarized (clusters at 0 / 1); usable only while the model is genuinely uncertain |
+
+Rule of thumb: **extract the model's native probability channel; never ask
+a model to state one.** A verbalized rating collapses a rich next-token
+distribution into a round number.
+
+This makes cfar a **quality validator** as much as a calibrator. A scorer
+whose benign scores are constant has no operating point to choose, and cfar
+refuses to invent one — the error names the route and the reason. In a
+`compare_scorers` run, a candidate that cannot be calibrated is listed
+under "Failed candidates" with its reason instead of aborting the
+comparison: a degenerate scorer is a finding about that candidate, not
+about your evaluation.
+
 ## Drift monitoring
 
 `DriftMonitor.check(route, live_h0_scores)` compares a live benign sample
@@ -320,6 +330,38 @@ scores = from_logprobs(logprobs_2d)              # exp(mean(logprob)) per sequen
 using the two-sample Kolmogorov–Smirnov test and the Wasserstein distance.
 `drift_detected` is raised when the KS p-value falls below `alpha` (default
 `0.01`).
+
+## Why not hand-tuned thresholds
+
+Production stacks gate on magic numbers. `if score > 0.75` means nothing
+statistically: the right cutoff varies per model, per prompt template, and
+per score scale — and nobody knows the resulting false-alarm rate.
+
+| hand-tuned threshold | cfar cutoff |
+|---|---|
+| no statistical meaning | `P(score > γ \| H0) ≈ target PFA` |
+| per-model folklore | calibrated from your own benign traffic |
+| no alarm budget | Šidák-corrected system-wide PFA budget |
+| silent degradation | KS + Wasserstein drift monitoring |
+
+## What cfar is not
+
+- **Not a model library.** You compose your model + task description into
+  a `ScoreFn` (or pass raw scores); cfar never loads models or inspects
+  text.
+- **Not a scorer fixer.** cfar holds the false-alarm budget exactly and
+  *measures* how well a scorer separates signal from benign traffic (H1
+  recall + advisories). A weak scorer is reported, not repaired — the fix
+  is a better prompt or model, and `compare_scorers` tells you which.
+- **Not conformal prediction.** Conformal gives distribution-free coverage
+  guarantees for prediction sets and uncertainty bounds; cfar solves the
+  binary-gate question — an extreme-tail quantile of the benign
+  distribution under an explicit alarm budget — and wraps it in runtime
+  gating, manifests, and drift monitoring. Complementary, not competing.
+- **Not magic.** Calibration needs a benign (H0) sample of at least 30
+  scores per route, and an optional signal (H1) sample for the recall
+  check. Saturated or fully tied score tails fail loudly
+  (`CalibrationError`) instead of producing a silent garbage cutoff.
 
 ## Development
 

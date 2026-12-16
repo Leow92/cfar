@@ -22,7 +22,7 @@ partitions H0 (benign) / H1 (signal) by label itself.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,7 +32,7 @@ from numpy.typing import ArrayLike
 from cfar import __version__
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator
 from cfar.dataset import DatasetRecord, load_dataset, validate_dataset
-from cfar.exceptions import ValidationError
+from cfar.exceptions import CalibrationError, ValidationError
 
 __all__ = [
     "ScoreFn",
@@ -42,6 +42,7 @@ __all__ = [
     "compare_scorers_on_dataset",
     "ScorerRanking",
     "ScorerComparison",
+    "ScorerFailure",
 ]
 
 ScoreFn = Callable[[Sequence[str]], ArrayLike]
@@ -370,16 +371,37 @@ class ScorerRanking:
 
 
 @dataclass
+class ScorerFailure:
+    """A candidate that could not be calibrated, with the reason.
+
+    Failed candidates are skipped rather than aborting the comparison:
+    a degenerate scorer (for example, one whose benign scores are constant)
+    is a finding about that candidate, not a reason to discard the
+    evaluation of the others.
+    """
+
+    name: str
+    error: str
+    """What went wrong, e.g. 'scores are constant; ...'."""
+
+
+@dataclass
 class ScorerComparison:
     """Ranked result of :func:`compare_scorers`, best candidate first."""
 
     rankings: list[ScorerRanking]
+    failures: list[ScorerFailure] = field(default_factory=list)
+    """Candidates that failed calibration, with reasons (may be empty)."""
 
     @property
     def best(self) -> ScorerRanking:
         """The top-ranked candidate."""
         if not self.rankings:
-            raise ValidationError("comparison contains no candidates")
+            failed = ", ".join(f.name for f in self.failures) or "none"
+            raise ValidationError(
+                "comparison contains no calibratable candidates "
+                f"(failed: {failed})"
+            )
         return self.rankings[0]
 
     def summary(self) -> str:
@@ -400,7 +422,11 @@ class ScorerComparison:
                 f"{ranking.name:<28} {ranking.mean_h1_recall:>12.4f} {ci:<19} "
                 f"{ranking.worst_h1_recall:>13.4f} {ranking.n_advisories:>11d}  {thresholds}"
             )
-        lines.append(minor)
+        if self.failures:
+            lines.append("Failed candidates (not ranked):")
+            for failure in self.failures:
+                lines.append(f"  {failure.name}: {failure.error}")
+            lines.append(minor)
         budget = self._budget_label()
         lines.append(
             f"Budget: {budget} - PFA targeted on the fitted H0 model "
@@ -435,33 +461,42 @@ def _rank_candidates(
     random_state: int | np.random.Generator | None,
     candidate_prompts: Mapping[str, Mapping[str, str]] | None = None,
 ) -> "ScorerComparison":
-    """Calibrate every candidate on the same texts and rank them best-first."""
+    """Calibrate every candidate on the same texts and rank them best-first.
+
+    A candidate that cannot be calibrated (constant scores, degenerate tail,
+    ...) is recorded as a failure and skipped; the others are still ranked.
+    """
     rankings: list[ScorerRanking] = []
-    for name, scorers in candidates.items():
-        route_fns = _resolve_scorers(scorers, h0)
-        evidence = _calibrate_texts(
-            route_fns, h0, h1, name=str(name),
-            target_pfa=target_pfa, system_pfa=system_pfa, method=method,
-            n_simulations=n_simulations, n_bootstrap=n_bootstrap,
-            tail_fraction=tail_fraction, random_state=random_state,
-            prompts=None if candidate_prompts is None else candidate_prompts.get(name),
-        )
-        successes = 0.0
-        n_h1 = 0
-        recalls: list[float] = []
-        for route, artifact in evidence.manifest.routes.items():
-            if artifact.h1_recall is None:
-                continue
-            h1_arr = evidence.h1_scores.get(route)
-            n = 0 if h1_arr is None else int(np.size(h1_arr))
-            successes += artifact.h1_recall * n
-            n_h1 += n
-            recalls.append(artifact.h1_recall)
-        if not recalls:
-            raise ValidationError(
-                f"candidate {name!r} produced no H1 recall; check h1 coverage"
+    failures: list[ScorerFailure] = []
+    resolved = {name: _resolve_scorers(scorers, h0) for name, scorers in candidates.items()}
+    for name, route_fns in resolved.items():
+        try:
+            evidence = _calibrate_texts(
+                route_fns, h0, h1, name=str(name),
+                target_pfa=target_pfa, system_pfa=system_pfa, method=method,
+                n_simulations=n_simulations, n_bootstrap=n_bootstrap,
+                tail_fraction=tail_fraction, random_state=random_state,
+                prompts=None if candidate_prompts is None else candidate_prompts.get(name),
             )
-        ci_low, ci_high = _wilson_ci(successes, n_h1)
+            successes = 0.0
+            n_h1 = 0
+            recalls: list[float] = []
+            for route, artifact in evidence.manifest.routes.items():
+                if artifact.h1_recall is None:
+                    continue
+                h1_arr = evidence.h1_scores.get(route)
+                n = 0 if h1_arr is None else int(np.size(h1_arr))
+                successes += artifact.h1_recall * n
+                n_h1 += n
+                recalls.append(artifact.h1_recall)
+            if not recalls:
+                raise ValidationError(
+                    f"candidate {name!r} produced no H1 recall; check h1 coverage"
+                )
+            ci_low, ci_high = _wilson_ci(successes, n_h1)
+        except (ValidationError, CalibrationError) as exc:
+            failures.append(ScorerFailure(name=str(name), error=str(exc)))
+            continue
         rankings.append(
             ScorerRanking(
                 name=str(name),
@@ -477,7 +512,9 @@ def _rank_candidates(
         range(len(rankings)),
         key=lambda i: (-rankings[i].mean_h1_recall, rankings[i].n_advisories, i),
     )
-    return ScorerComparison(rankings=[rankings[i] for i in order])
+    return ScorerComparison(
+        rankings=[rankings[i] for i in order], failures=failures
+    )
 
 
 def compare_scorers(

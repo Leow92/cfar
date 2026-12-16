@@ -293,6 +293,44 @@ class TestCompareScorersOnDataset:
 
 
 class TestCompareScorers:
+    def test_degenerate_candidate_skipped_not_fatal(self):
+        constant = lambda texts: np.zeros(len(texts))  # noqa: E731
+        comparison = compare_scorers(
+            {"constant": constant, "good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        assert [r.name for r in comparison.rankings] == ["good"]
+        assert len(comparison.failures) == 1
+        assert comparison.failures[0].name == "constant"
+        assert "constant" in comparison.failures[0].error
+        assert comparison.best.name == "good"
+
+    def test_failed_candidates_listed_in_summary(self):
+        constant = lambda texts: np.zeros(len(texts))  # noqa: E731
+        comparison = compare_scorers(
+            {"constant": constant, "good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        text = comparison.summary()
+        assert "Failed candidates" in text
+        assert "constant" in text
+
+    def test_all_candidates_failed_reports_names(self):
+        constant = lambda texts: np.zeros(len(texts))  # noqa: E731
+        comparison = compare_scorers(
+            {"constant": constant},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        assert comparison.rankings == []
+        with pytest.raises(ValidationError, match="constant"):
+            _ = comparison.best
+
     def test_ranks_good_scorer_first(self):
         comparison = compare_scorers(
             {"bad": bad_scorer(), "good": good_scorer()},

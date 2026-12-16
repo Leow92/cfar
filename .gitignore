@@ -1,11 +1,31 @@
+# Python
 .venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 build/
 dist/
+
+# Test / tooling caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Coverage
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
+
+# Secrets / local environment (never commit keys)
+.env
+.env.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Generated demo artifacts (created on first run)
 examples/data/
 examples/output/
