@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-14** · Package version: **0.2.0** · Overall status: **complete, all tests green, validated on real models**
+> Last updated: **2026-12-16** · Package version: **0.2.0** (unreleased changes since — see [Changelog](#changelog)) · Overall status: **complete, all tests green, validated on real models**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -13,7 +13,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | Version | 0.2.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **116 / 116 passing** (`pytest -v`, 4.3 s) |
+| Test suite | **125 / 125 passing** (`pytest -v`, 4.5 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -27,17 +27,18 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 |---|---|---|
 | `src/cfar/exceptions.py` | done | `CFARError`, `ValidationError`, `CalibrationError` |
 | `src/cfar/adapters.py` | done | `from_logits`, `from_cosine`, `from_logprobs` — bounded `[0,1]` float64, NaN-rejecting |
-| `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt recorded per route) |
+| `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget; uncalibratable candidates recorded as `ScorerFailure` instead of aborting), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt recorded per route) |
 | `src/cfar/dataset.py` | done | `DatasetRecord` (frozen dataclass), `validate_dataset`, `load_dataset` — dependency-free `{"case", "label"}` schema validation |
 | `src/cfar/estimators.py` | done | `estimate_threshold` + `EstimationResult`; `empirical`, `beta_montecarlo`, `evt_montecarlo` (default); PWM GPD bootstrap CI |
 | `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load), `RuntimeGate` |
 | `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report) |
 | `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein) |
+| `src/cfar/__main__.py` | done | `python -m cfar --help` / `--version` — terminal usage map (three entry levels) for humans and AI agents |
 | `src/cfar/__init__.py` | done | Public API re-exports, `__version__` |
-| `tests/` (6 files) | done | 105 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset |
-| `examples/` (3 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); plus `email_bills.py` — zero-dependency end-to-end walkthrough (compare → calibrate → gate → drift) |
+| `tests/` (6 files) | done | 125 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset |
+| `examples/` (8 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); `email_bills.py` — zero-dependency end-to-end walkthrough; bank orchestrator suite — `bank_orchestrator.py` (multi-tool routing, Jinja2 prompt, near-miss negatives, drift), `bank_orchestrator_models.py` (real-model comparison: d3-edge vs mistral-small-latest vs keyword), `bank_three_levels.py` (same task at all three entry levels, verifies identical gammas) |
 | `pyproject.toml` | done | Metadata, deps, `pythonpath=["src"]` for pytest |
-| `README.md` | done | PRD-style README: problem, deliverables ("what you get"), non-goals ("what cfar is not"), 5-step workflow, ASCII architecture, quickstart, harness/dataset/schema/estimator references |
+| `README.md` | done | Usage-first README: three entry levels (raw scores / texts + scorer / labeled dataset) with the naming rule, quickstart, harness/dataset/schema/estimator references, scorer-channel quality table, PRD material (why / non-goals) demoted to reference sections |
 | `LICENSE` | done | Full Apache-2.0 text |
 
 ---
@@ -100,7 +101,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **116 passed, 0 failed, 0 warnings** (4.25 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **125 passed, 0 failed, 0 warnings** (4.51 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
 | `pip install -e .` | OK — metadata + src layout valid |
 | EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; simulated PFA = 0.050 |
 | Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; simulated PFA ≈ 0.05 |
@@ -108,6 +109,9 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `RuntimeGate.evaluate()` latency | < 0.1 ms per call (dict-cached lookup) |
 | Drift detection (synthetic) | stationary → no drift (KS p = 0.93); shifted → drift flagged |
 | `examples/email_bills.py` (2026-12-14) | End-to-end harness demo runs clean on the labeled JSON dataset: `compare_scorers` ranks embedding cosine (recall 1.00) over keyword overlap (0.635, 2 advisories) at 5% PFA; winner calibrated (γ = 0.562, CI [0.549, 0.563]); 6/6 heldout emails gated correctly vs labels; stationary live traffic clean (KS p = 1.00), shifted finance newsletters flagged (KS p = 8e-20). One honest KS tail advisory on the toy template data — the audit working as intended. |
+| `examples/bank_orchestrator.py` (2026-12-16) | Multi-tool bank router (4 tools, Jinja2 prompt, near-miss negatives): calibrates under system_pfa=0.05, 10/10 held-out exact tool-set matches (incl. multi-tool and no-tool cases); drift detection flags lexically-shifted benign traffic (KS p = 9e-36) while clearing stationary traffic. |
+| `examples/bank_orchestrator_models.py` (2026-12-16) | Real-model comparison on the bank dataset: d3-edge (Decision 3.0, 0.6B, native probability head) calibrates cleanly (mean recall 0.75, Wilson CI [0.67, 0.79]); mistral-small-latest via verbalized self-ratings is **uncalibratable** — constant H0 on 3/4 routes (cfar refuses, recorded as `ScorerFailure`); keyword stand-in wins on synthetic data (recall 0.86) but is circular by construction. Key finding: verbalized LLM self-ratings are a degenerate score channel; use native probability channels. |
+| `examples/bank_three_levels.py` (2026-12-16) | Same bank task at all three entry levels: raw scores / texts + ScoreFn / labeled dataset produce **bit-identical gammas** on all 4 routes (level 3 receives the per-route Šidák share, matching `system_pfa`'s internal split); 10/10 held-out gating. |
 
 ### Real-model validation (`examples/`, 2026-11-12)
 
@@ -137,6 +141,14 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 ---
 
 ## Changelog
+
+### Unreleased (post-0.2.0)
+- Prompt audit-trail symmetry: `compare_scorers` (texts level) now accepts `prompts=` like every other entry point — a string is recorded on every route the candidate calibrates; a mapping of route to prompt supports multi-route candidates (e.g. per-tool routing prompts). Unknown candidates/routes and empty prompts are rejected with the same error style as the dataset variant. +6 tests (125 total).
+- Comparison robustness (`harness.py`): a candidate that cannot be calibrated (constant scores, degenerate tail, ...) is recorded as a `ScorerFailure` in `ScorerComparison.failures` and listed in the summary table under "Failed candidates" instead of aborting the whole comparison. Structural errors (route mismatch, malformed datasets) still fail fast — the split is: programming errors raise, empirical findings are reported. +3 tests (119 total).
+- `python -m cfar` (`__main__.py`): `--help` prints the usage map (three entry levels, comparison + drift entry points); `--version` prints the version. Terminal discoverability for humans and AI agents.
+- README restructured usage-first: "Three ways in" (raw scores / texts + scorer / labeled dataset) with the naming rule and the only-hard-requirements statement; "What cfar needs from a scorer" (graded channels table, `ScoreFn = model + channel + prompt` identity, quality-validator positioning); PRD material (why / non-goals) demoted to reference sections.
+- Bank orchestrator examples: `bank_orchestrator.py` (multi-tool routing with a real Jinja2 prompt, near-miss negatives, held-out multi-tool/no-tool cases, drift), `bank_orchestrator_models.py` (real-model comparison: d3-edge vs mistral-small-latest vs keyword stand-in — mistral's verbalized self-ratings are uncalibratable, the documented degenerate-channel case), `bank_three_levels.py` (all three entry levels on the same task, bit-identical gammas).
+- `.gitignore`: tool caches (mypy/ruff), coverage variants, `.env*` (secrets), editor/OS noise.
 
 ### 0.2.0 — 2026-12-14
 - Scoring harness (`src/cfar/harness.py`): `ScoreFn` contract, `calibrate_from_texts()` (texts + scorer → calibrated evidence in one call), `compare_scorers()` + `ScorerComparison` (rank candidate scorers by H1 recall at a fixed false-alarm budget). cfar still never loads models or inspects text — users compose their model with a cfar adapter into a `ScoreFn`, and the same callable runs offline and at runtime.

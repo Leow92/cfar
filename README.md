@@ -50,6 +50,15 @@ split across routes). Everything else is an optional layer:
   over the manifest's thresholds, `DriftMonitor.check()` over its H0
   fingerprint.
 
+Naming rule: `calibrate_*` / `compare_*` are the two verbs; the bare form
+takes the family's primitive input (score arrays for `calibrate`, shared
+texts for `compare` — fair ranking requires cfar to run every candidate
+over the same data), and `_from_texts` / `_on_dataset` mark the
+convenience layers that hand cfar rawer material.
+
+`examples/bank_three_levels.py` runs the same bank-assistant task at all
+three levels and verifies they converge to identical gammas.
+
 ## Quickstart — the two-call floor
 
 Raw scores; no texts, no model, no dataset, no prompt.
@@ -124,9 +133,18 @@ best = comparison.best   # .name, .evidence, .mean_h1_recall, .n_advisories
 The task description ("prompt") shapes the score distribution, so the
 threshold is only valid for the prompt that produced it. Pass it explicitly
 and cfar records it in the manifest per route — change the prompt and the
-manifest is visibly stale:
+manifest is visibly stale. Both comparison entry points take the audit
+trail: a string is recorded on every route the candidate calibrates, a
+mapping gives per-route prompts for multi-route candidates:
 
 ```python
+comparison = compare_scorers(
+    {"detailed prompt": fn_a, "vague prompt": fn_b},
+    h0_texts={"bills": benign_emails},
+    h1_texts={"bills": bill_emails},
+    prompts={"detailed prompt": desc_a, "vague prompt": desc_b},
+    target_pfa=0.05,
+)
 comparison = compare_scorers_on_dataset(
     {"detailed prompt": fn_a, "vague prompt": fn_b},
     "emails.json", route="bills", signal_label="bill",
@@ -300,6 +318,20 @@ scores = from_logprobs(logprobs_2d)              # exp(mean(logprob)) per sequen
 
 A `ScoreFn` must emit **graded** confidence: a benign (H0) sample with
 enough distinct values near the cutoff that its (1 − α) quantile is pinned.
+A `ScoreFn` is one composed choice — the model is a parameter inside it,
+never a cfar argument:
+
+```
+ScoreFn = your model + a channel (probability head / logprobs / cosine) + the prompt
+```
+
+The threshold is married to that exact triple: γ calibrated for one model,
+channel, or prompt is meaningless for any other. The manifest records the
+prompt and the H0 fingerprint (the marriage certificate); runtime must
+score with the same `ScoreFn` that calibrated; `DriftMonitor` is the
+divorce detector — swap the model or prompt without recalibrating and
+live scores stop matching the fingerprint.
+
 cfar is agnostic about where the scores come from, but the channels are
 not equal:
 

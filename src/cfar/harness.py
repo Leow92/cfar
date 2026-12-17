@@ -522,6 +522,7 @@ def compare_scorers(
     h0_texts: Mapping[str, Sequence[str]],
     h1_texts: Mapping[str, Sequence[str]],
     *,
+    prompts: Mapping[str, str | Mapping[str, str]] | None = None,
     target_pfa: float | Mapping[str, float] | None = None,
     system_pfa: float | None = None,
     method: Any = "evt_montecarlo",
@@ -546,6 +547,13 @@ def compare_scorers(
         h0_texts: mapping of route name to benign / near-miss texts.
         h1_texts: mapping of route name to signal texts; required, because
             recall is the ranking metric.
+        prompts: optional mapping of candidate name to the task description
+            / prompt behind its scorer — either a single string (recorded on
+            every route the candidate calibrates) or, for multi-route
+            candidates, a mapping of route name to prompt. Recorded in each
+            candidate's manifest so the audit trail shows which prompt
+            produced which threshold. Candidates absent from the mapping
+            record no prompt.
         target_pfa, system_pfa, method, n_simulations, n_bootstrap,
         tail_fraction, random_state: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
@@ -568,11 +576,43 @@ def compare_scorers(
             "compare_scorers requires h1_texts (signal samples) to rank "
             "candidates by H1 recall"
         )
+    candidate_prompts = None
+    if prompts is not None:
+        if not isinstance(prompts, Mapping):
+            raise ValidationError("prompts must be a mapping of candidate name to prompt")
+        unknown = sorted(set(prompts) - set(candidates))
+        if unknown:
+            raise ValidationError(
+                f"prompts contains unknown candidates: {unknown}"
+            )
+        candidate_prompts = {}
+        for name, prompt in prompts.items():
+            if isinstance(prompt, Mapping):
+                unknown_routes = sorted(set(prompt) - set(h0))
+                if unknown_routes:
+                    raise ValidationError(
+                        f"prompts for candidate {name!r} contain unknown "
+                        f"routes: {unknown_routes}"
+                    )
+                for route, value in prompt.items():
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValidationError(
+                            f"prompt for candidate {name!r} route {route!r} "
+                            "must be a non-empty string"
+                        )
+                candidate_prompts[name] = dict(prompt)
+            else:
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise ValidationError(
+                        f"prompt for candidate {name!r} must be a non-empty string"
+                    )
+                candidate_prompts[name] = {route: prompt for route in h0}
     return _rank_candidates(
         candidates, h0, h1,
         target_pfa=target_pfa, system_pfa=system_pfa, method=method,
         n_simulations=n_simulations, n_bootstrap=n_bootstrap,
         tail_fraction=tail_fraction, random_state=random_state,
+        candidate_prompts=candidate_prompts,
     )
 
 

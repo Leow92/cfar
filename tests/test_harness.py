@@ -420,6 +420,63 @@ class TestCompareScorers:
                 target_pfa=0.05,
             )
 
+    def test_candidate_prompts_recorded(self):
+        comparison = compare_scorers(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            prompts={"good": "prompt G"}, target_pfa=0.05,
+        )
+        by_name = {r.name: r for r in comparison.rankings}
+        assert by_name["good"].evidence.manifest.routes[ROUTE].prompt == "prompt G"
+        assert by_name["bad"].evidence.manifest.routes[ROUTE].prompt is None
+
+    def test_per_route_prompts_recorded(self):
+        h0 = {"a": benign_texts(), "b": benign_texts()}
+        h1 = {"a": bill_texts(), "b": bill_texts()}
+        comparison = compare_scorers(
+            {"good": {"a": good_scorer(), "b": good_scorer()}},
+            h0, h1_texts=h1,
+            prompts={"good": {"a": "prompt A", "b": "prompt B"}},
+            system_pfa=0.05,
+        )
+        routes = comparison.best.evidence.manifest.routes
+        assert routes["a"].prompt == "prompt A"
+        assert routes["b"].prompt == "prompt B"
+
+    def test_string_prompt_broadcasts_to_all_routes(self):
+        h0 = {"a": benign_texts(), "b": benign_texts()}
+        h1 = {"a": bill_texts(), "b": bill_texts()}
+        comparison = compare_scorers(
+            {"good": {"a": good_scorer(), "b": good_scorer()}},
+            h0, h1_texts=h1,
+            prompts={"good": "shared prompt"}, system_pfa=0.05,
+        )
+        routes = comparison.best.evidence.manifest.routes
+        assert routes["a"].prompt == "shared prompt"
+        assert routes["b"].prompt == "shared prompt"
+
+    def test_unknown_candidate_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="unknown candidates"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                prompts={"missing": "x"}, target_pfa=0.05,
+            )
+
+    def test_unknown_route_in_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="unknown routes"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                prompts={"good": {"nope": "x"}}, target_pfa=0.05,
+            )
+
+    def test_empty_candidate_prompt_rejected(self):
+        with pytest.raises(ValidationError, match="non-empty string"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                prompts={"good": "   "}, target_pfa=0.05,
+            )
+
     def test_advisory_count_reported(self):
         comparison = compare_scorers(
             {"bad": bad_scorer(), "good": good_scorer()},

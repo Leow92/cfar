@@ -15,7 +15,7 @@ system_pfa=0.05 budget:
 
 compare_scorers() ranks them by mean H1 recall with pooled Wilson 95% CIs;
 the winner's evidence is then used to gate the held-out cases (including the
-multi-tool one). NOT committed — functional test.
+multi-tool one).
 
 Run:
     export MISTRAL_API_KEY=...
