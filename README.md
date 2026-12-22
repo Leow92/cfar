@@ -7,8 +7,10 @@ it gives you the cutoff, the audit trail, the runtime gate, and the drift
 alarm.
 
 - Runtime dependencies: `numpy` + `scipy`. Nothing else.
-- Model-agnostic: cfar never loads models and never touches text or PII —
-  it operates on bounded `[0, 1]` confidence scores.
+- Model-agnostic: cfar never loads models, and it never inspects or
+  persists your input texts — it operates on bounded `[0, 1]` confidence
+  scores. Prompts you explicitly pass for the audit trail are the one
+  recorded exception (as a SHA-256 hash in reports).
 - Deterministic calibration (seeded), JSON manifests, self-contained
   HTML/SVG audit reports.
 
@@ -47,8 +49,8 @@ split across routes). Everything else is an optional layer:
   `compare_scorers_on_dataset` (dataset) calibrate every candidate under
   the same budget and rank them by H1 recall with Wilson 95% CIs.
 - **Runtime is always the same two objects** — `RuntimeGate.evaluate()`
-  over the manifest's thresholds, `DriftMonitor.check()` over its H0
-  fingerprint.
+  over the manifest's thresholds, `DriftMonitor.check()` over its stored
+  H0 baseline.
 
 Naming rule: `calibrate_*` / `compare_*` are the two verbs; the bare form
 takes the family's primitive input (score arrays for `calibrate`, shared
@@ -97,8 +99,8 @@ print(report.drift_detected, report.ks_pvalue)
 
 Have texts rather than scores? Bring a `ScoreFn` — a callable mapping a batch
 of texts to bounded `[0, 1]` scores, your model composed with an adapter — and
-let cfar run the loop. Because the same `ScoreFn` runs offline and at runtime,
-the cutoff can never drift from the scoring path that produced it.
+let cfar run the loop. The same `ScoreFn` runs offline and at runtime, so the
+cutoff is derived from the scoring path that will gate in production.
 
 The examples below use one concrete task — spotting bill emails — but the
 pattern is identical for any binary decision: route a query or answer
@@ -117,9 +119,11 @@ evidence = calibrate_from_texts(
 
 # or: evaluate several candidate scorers on the same data — every candidate
 # is calibrated under the same budget, so the ranking is driven by H1
-# recall (then fewest advisories); the table includes a pooled Wilson 95%
-# CI on recall, since candidates whose intervals overlap are not
-# distinguishable at that H1 sample size
+# recall (then fewest advisories); the table reports macro recall (each
+# route counts equally) and micro recall (pooled) with a Wilson 95% CI on
+# the micro estimate — non-overlapping CIs imply separation, overlapping
+# ones are inconclusive (candidates share the same H1 texts, so use a
+# paired test for a decisive comparison)
 comparison = compare_scorers(
     {"embedding": score_fn, "keywords": keyword_fn},
     h0_texts={"bills": benign_emails},
@@ -127,7 +131,7 @@ comparison = compare_scorers(
     target_pfa=0.05,
 )
 print(comparison.summary())
-best = comparison.best   # .name, .evidence, .mean_h1_recall, .n_advisories
+best = comparison.best   # .name, .evidence, .mean_h1_recall, .micro_recall, .n_advisories
 ```
 
 The task description ("prompt") shapes the score distribution, so the
@@ -194,13 +198,14 @@ gitignored `examples/data/`, like all demo data.
 
 | deliverable | API |
 |---|---|
-| Per-route cutoff γ with a 95% bootstrap CI, simulated PFA, and a goodness-of-fit check | `MultiRouteCalibrator`, `calibrate_from_texts`, `calibrate_from_dataset` |
+| Per-route cutoff γ with a 95% bootstrap CI, reference PFA, and a goodness-of-fit check | `MultiRouteCalibrator`, `calibrate_from_texts`, `calibrate_from_dataset` |
 | A system-wide false-alarm budget split across routes (Šidák FWER) | `system_pfa=0.05` |
-| Scorer / prompt comparison on the same data at the same budget, ranked by H1 recall with Wilson 95% CIs | `compare_scorers`, `compare_scorers_on_dataset` |
+| Scorer / prompt comparison on the same data at the same budget, ranked by H1 recall (macro and pooled micro, Wilson 95% CI on micro) | `compare_scorers`, `compare_scorers_on_dataset` |
 | Scorer validation: degenerate channels (constant or fully tied benign scores) fail loudly, and a candidate that cannot be calibrated is reported with its reason instead of aborting the comparison | `CalibrationError`, `ScorerComparison.failures` |
-| A JSON manifest + self-contained HTML audit report (threshold, CI, prompt, H0 fingerprint) | `evidence.save_manifest()`, `evidence.export_report()` |
-| A microsecond runtime gate over the calibrated thresholds | `RuntimeGate.evaluate()` |
-| Drift detection of live benign traffic against the calibrated fingerprint | `DriftMonitor.check()` |
+| A JSON manifest + self-contained HTML audit report (threshold, CI, prompt hash, tail-extrapolation flag) | `evidence.save_manifest()`, `evidence.export_report()` |
+| Deployment verification: the scorer identity you are about to ship diffed against what was calibrated | `calibrate(..., scorer_identity=)`, `manifest.verify_identity(expected)` |
+| A microsecond runtime gate over the calibrated thresholds, with a structured report and a strict fail-open guard | `RuntimeGate.evaluate()`, `RuntimeGate.evaluate_detailed()`, `evaluate(..., strict=True)` |
+| Drift detection of live benign traffic against the stored H0 baseline | `DriftMonitor.check()` |
 
 ## How it works
 
@@ -217,7 +222,7 @@ Five steps, each a small API:
 4. **Gate** — `RuntimeGate.evaluate()` returns every triggered route,
    ranked; lookup is a pre-cached dict access.
 5. **Monitor** — `DriftMonitor.check()` compares live benign traffic to
-   the calibrated fingerprint; flagged drift means recalibrate.
+   the stored H0 baseline; flagged drift means recalibrate.
 
 ```
 OFFLINE CALIBRATION
@@ -232,7 +237,7 @@ OFFLINE CALIBRATION
       ▼
   estimators:  empirical ─────────────────┐
                beta_montecarlo ───────────┤   γ, 95% bootstrap CI,
-               evt_montecarlo (default) ──┘   simulated PFA, KS goodness-of-fit
+               evt_montecarlo (default) ──┘   reference PFA, KS goodness-of-fit
       ▼
   CalibrationManifest (JSON) ──▶ audit report: self-contained HTML + inline SVG
 
@@ -249,21 +254,30 @@ RUNTIME
 | `beta_montecarlo` | `Beta(a, b)` on `[0, 1]` | smooth unimodal score distributions |
 | `evt_montecarlo` (default) | Generalized Pareto tail in logit space | heavy or bounded tails; extrapolates without ever leaving `[0, 1]` |
 
-All methods return γ with a 95% bootstrap CI, the simulated PFA, and a KS
-goodness-of-fit p-value (1.0 for the non-parametric `empirical` method).
+All methods return γ with a 95% bootstrap CI, the reference PFA (the PFA
+of γ on the distribution it was derived from — near the target by
+construction, not independent validation), and a KS goodness-of-fit
+p-value (1.0 for the non-parametric `empirical` method).
 
 ### EVT detail (default)
 
 Scores are mapped to unconstrained logit space `z = logit(s)` so tail
 extrapolation can never produce values outside `[0, 1]` when mapped back via
-`expit`. Exceedances above `u = quantile(z, 1 - tail_fraction)` (falling back
-to the 0.80 quantile when the tail is too thin) are fitted with a Generalized
-Pareto Distribution (`scipy.stats.genpareto.fit(..., floc=0)`); a hybrid
-Monte Carlo simulation — empirical body with probability `1 - tail_fraction`,
-`u + GPD(ξ, σ)` tail with probability `tail_fraction` — yields
-`γ = quantile(s_MC, 1 - target_pfa)`. Bootstrap CIs refit the GPD with a
-closed-form probability-weighted-moments (PWM) estimator inside the loop, so
-a full calibration finishes in well under 250 ms.
+`expit`. Exceedances above `u = quantile(z, 1 - tail_fraction)` are fitted
+with a Generalized Pareto Distribution (`scipy.stats.genpareto.fit(...,
+floc=0)`); a hybrid Monte Carlo simulation — empirical body with
+probability `1 - tail_fraction`, `u + GPD(ξ, σ)` tail with probability
+`tail_fraction` — yields `γ = quantile(s_MC, 1 - target_pfa)`. Bootstrap
+CIs refit the GPD with a closed-form probability-weighted-moments (PWM)
+estimator inside the loop, so a full calibration finishes in well under
+250 ms.
+
+**Thin tails are honest, not decorated.** When fewer than 10 exceedances
+are available, a GPD fit would be statistical decoration — the estimator
+falls back *explicitly* to the empirical quantile (no extrapolation),
+records `tail_extrapolated=False` and `n_tail_exceedances` in the
+manifest, and the calibrator attaches a mandatory advisory. Collect more
+calibration samples before trusting the extreme tail.
 
 ## System-wide PFA budget (Šidák)
 
@@ -289,7 +303,9 @@ and the calculator. `RuntimeGate.evaluate()` handles this by design:
   γ, ranked best-first, not just the top match.
 - **The budget already covers it** — Šidák prices the event "a benign query
   triggers *any* route" per query, not per firing, so traffic that
-  legitimately calls several tools never breaks the system PFA budget.
+  legitimately calls several tools never breaks the system PFA budget
+  (under the independence assumption above — correlated scorers make it
+  conservative).
 - **`min_margin` is the eagerness dial** — runner-ups more than `min_margin`
   below the leader are dropped. Genuinely blended queries score close on
   both heads and survive; a faint secondary echo is suppressed.
@@ -327,10 +343,14 @@ ScoreFn = your model + a channel (probability head / logprobs / cosine) + the pr
 
 The threshold is married to that exact triple: γ calibrated for one model,
 channel, or prompt is meaningless for any other. The manifest records the
-prompt and the H0 fingerprint (the marriage certificate); runtime must
-score with the same `ScoreFn` that calibrated; `DriftMonitor` is the
-divorce detector — swap the model or prompt without recalibrating and
-live scores stop matching the fingerprint.
+prompt (raw in the manifest, SHA-256 in reports), whatever identity
+entries you declare — `calibrate(..., scorer_identity={"router":
+{"model": "d3-edge", "channel": "probability head"}})` — and the raw H0
+sample: the marriage certificate. Before deploying,
+`manifest.verify_identity(expected)` diffs what you are about to ship
+against what was calibrated and returns every mismatch; `DriftMonitor` is
+the divorce detector — swap the model or prompt without recalibrating and
+live scores stop matching the baseline.
 
 cfar is agnostic about where the scores come from, but the channels are
 not equal:
@@ -358,10 +378,25 @@ about your evaluation.
 ## Drift monitoring
 
 `DriftMonitor.check(route, live_h0_scores)` compares a live benign sample
-(n ≥ 20) against the 101-point percentile fingerprint stored in the manifest
-using the two-sample Kolmogorov–Smirnov test and the Wasserstein distance.
-`drift_detected` is raised when the KS p-value falls below `alpha` (default
-`0.01`).
+(n ≥ 20) against the raw H0 score sample stored in the manifest, using the
+two-sample Kolmogorov–Smirnov test and the Wasserstein distance.
+`drift_detected` is raised when the KS p-value falls below `alpha`
+(default `0.01`).
+
+Three honest caveats:
+
+- **The live sample must be labeled H0 traffic** — benign queries verified
+  by human review or downstream labels, not raw production traffic. Raw
+  traffic contains true positives; flagging those as "drift" is a category
+  error.
+- **`alpha` is per check.** Monitoring many routes or checking on a
+  schedule inflates the family-wise alarm rate; a sequential alarm budget
+  is planned work.
+- **Legacy manifests (pre-0.4) store only a 101-point percentile
+  fingerprint**, not the raw sample. There the monitor reports distances
+  but raises no alarm (`drift_detected is None`, `baseline_kind
+  =="fingerprint"`) — a fingerprint is not a validated null. Recalibrate
+  to get a genuine two-sample baseline.
 
 ## Why not hand-tuned thresholds
 
@@ -393,7 +428,9 @@ per score scale — and nobody knows the resulting false-alarm rate.
 - **Not magic.** Calibration needs a benign (H0) sample of at least 30
   scores per route, and an optional signal (H1) sample for the recall
   check. Saturated or fully tied score tails fail loudly
-  (`CalibrationError`) instead of producing a silent garbage cutoff.
+  (`CalibrationError`) instead of producing a silent garbage cutoff, and
+  thin tails fall back explicitly to the empirical quantile with a
+  mandatory advisory.
 
 ## Development
 

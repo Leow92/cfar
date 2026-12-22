@@ -4,7 +4,7 @@ from __future__ import annotations
 
 # NOTE: __version__ must be defined before the submodule imports below;
 # cfar.calibrator reads it at import time.
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 from cfar.adapters import from_cosine, from_logits, from_logprobs
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator, ThresholdCalibrator
@@ -21,7 +21,7 @@ from cfar.harness import (
     compare_scorers,
     compare_scorers_on_dataset,
 )
-from cfar.manifest import CalibrationManifest, RouteArtifact, RuntimeGate
+from cfar.manifest import CalibrationManifest, GateReport, RouteArtifact, RuntimeGate
 from cfar.monitor import DriftMonitor, DriftReport
 
 __all__ = [
@@ -36,6 +36,7 @@ __all__ = [
     "estimate_threshold",
     "RouteArtifact",
     "CalibrationManifest",
+    "GateReport",
     "RuntimeGate",
     "CalibrationEvidence",
     "ThresholdCalibrator",

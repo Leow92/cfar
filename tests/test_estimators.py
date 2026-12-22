@@ -127,6 +127,24 @@ class TestEVTMonteCarlo:
         result = estimate_threshold(scores, 0.05, n_simulations=2000, n_bootstrap=100)
         assert 0.0 < result.threshold < 1.0
 
+    def test_thin_tail_falls_back_to_empirical_explicitly(self):
+        scores = logit_normal_scores(n=40, seed=5)
+        result = estimate_threshold(scores, 0.05, n_simulations=2000, n_bootstrap=100)
+        assert result.tail_extrapolated is False
+        assert 0 <= result.n_tail_exceedances < 10
+        assert result.n_simulations == 0
+        assert result.tail_params == {}
+        assert result.threshold == pytest.approx(float(np.quantile(scores, 0.95)))
+
+    def test_normal_tail_records_extrapolation(self):
+        result = estimate_threshold(logit_normal_scores(), 0.05)
+        assert result.tail_extrapolated is True
+        assert result.n_tail_exceedances >= 10
+
+    def test_simulated_pfa_is_deprecated_alias(self):
+        result = estimate_threshold(beta_scores(), 0.05, method="empirical")
+        assert result.simulated_pfa == result.reference_pfa
+
     def test_deterministic_given_seed(self):
         scores = logit_normal_scores()
         first = estimate_threshold(scores, 0.05, random_state=123)

@@ -1,4 +1,26 @@
-"""Runtime drift monitoring against a stored calibration baseline."""
+"""Runtime drift monitoring against a stored calibration baseline.
+
+The monitor compares a live benign sample against the baseline stored at
+calibration time. Two baseline kinds exist:
+
+* ``"sample"`` — the raw H0 score sample (manifests from cfar 0.4.0): the
+  two-sample Kolmogorov-Smirnov test is valid and ``drift_detected`` is a
+  boolean.
+* ``"fingerprint"`` — the 101-point percentile fingerprint (legacy
+  manifests): distances are reported, but the fingerprint is a set of
+  ordered summary statistics, not an i.i.d. sample, so no validated null
+  distribution exists — ``drift_detected`` is ``None`` and no alarm is
+  raised. Recalibrate to obtain a sample-backed baseline.
+
+Two operational caveats, by design:
+
+* ``alpha`` applies **per individual check**. Repeated checks (e.g. hourly)
+  inflate the cumulative false-alarm rate; budget accordingly or use an
+  alpha-spending scheme.
+* ``live_h0_scores`` must be known-benign traffic. Obtain labels via
+  verified samples, periodic human review, or gate-rejected traffic (note
+  the selection bias) — unlabeled production traffic cannot be passed as-is.
+"""
 
 from __future__ import annotations
 
@@ -27,16 +49,22 @@ class DriftReport:
     wasserstein_distance: float
     baseline_median: float
     live_median: float
-    drift_detected: bool
+    drift_detected: bool | None
+    """Boolean for ``"sample"`` baselines; ``None`` when the baseline is a
+    legacy fingerprint (no validated null distribution — distances only)."""
+    baseline_kind: str
+    """``"sample"`` (raw baseline, valid KS) or ``"fingerprint"`` (legacy
+    101-point summary; approximate p-value, no alarm)."""
 
 
 class DriftMonitor:
-    """Two-sample drift monitor over the manifest's H0 percentile fingerprints.
+    """Two-sample drift monitor over the manifest's stored H0 baseline.
 
-    Compares a live benign sample against the 101-point baseline fingerprint
-    stored at calibration time using the two-sample Kolmogorov-Smirnov test and
-    the Wasserstein distance. Drift is flagged when the KS p-value falls below
-    ``alpha``.
+    With a raw baseline sample (cfar >= 0.4.0 manifests) the two-sample KS
+    test is exact under the null; with legacy fingerprint-only manifests the
+    KS statistic and Wasserstein distance are reported as distances, but
+    ``drift_detected`` is ``None`` — the p-value's null distribution does
+    not hold for ordered quantiles, so no alarm is raised.
     """
 
     def __init__(self, manifest: CalibrationManifest, alpha: float = 0.01) -> None:
@@ -49,8 +77,14 @@ class DriftMonitor:
         self._manifest = manifest
         self._alpha = level
         self._baselines: dict[str, np.ndarray] = {
+            route: np.asarray(artifact.h0_sample, dtype=np.float64)
+            for route, artifact in manifest.routes.items()
+            if artifact.h0_sample is not None
+        }
+        self._fingerprints: dict[str, np.ndarray] = {
             route: np.asarray(artifact.h0_quantiles, dtype=np.float64)
             for route, artifact in manifest.routes.items()
+            if artifact.h0_sample is None
         }
 
     @property
@@ -67,18 +101,21 @@ class DriftMonitor:
 
         Args:
             route: calibrated route name.
-            live_h0_scores: fresh 1-D sample of benign scores (n >= 20) in
-                ``[0, 1]``.
+            live_h0_scores: fresh 1-D sample of *known-benign* scores
+                (n >= 20) in ``[0, 1]`` — see the module docstring for how
+                to obtain benign labels in production.
 
         Returns:
             Frozen :class:`DriftReport` with KS and Wasserstein statistics.
+            ``drift_detected`` is ``None`` for legacy fingerprint baselines.
 
         Raises:
             ValidationError: unknown route or invalid live sample.
         """
-        if route not in self._baselines:
+        if route not in self._baselines and route not in self._fingerprints:
             raise ValidationError(
-                f"unknown route {route!r}; calibrated routes: {sorted(self._baselines)}"
+                f"unknown route {route!r}; calibrated routes: "
+                f"{sorted(set(self._baselines) | set(self._fingerprints))}"
             )
         try:
             live = np.array(live_h0_scores, dtype=np.float64)
@@ -92,10 +129,15 @@ class DriftMonitor:
                 f"got {live.size}"
             )
         if not np.isfinite(live).all():
-            raise ValidationError("live scores must be finite (no NaN or +/-Inf)")
+            raise ValidationError("live scores must be finite (no NaN or +/- Inf)")
         if live.min() < 0.0 or live.max() > 1.0:
             raise ValidationError("live scores must lie within [0.0, 1.0]")
-        baseline = self._baselines[route]
+        if route in self._baselines:
+            baseline = self._baselines[route]
+            kind = "sample"
+        else:
+            baseline = self._fingerprints[route]
+            kind = "fingerprint"
         ks = stats.ks_2samp(baseline, live)
         wasserstein = stats.wasserstein_distance(baseline, live)
         return DriftReport(
@@ -105,5 +147,8 @@ class DriftMonitor:
             wasserstein_distance=float(wasserstein),
             baseline_median=float(np.median(baseline)),
             live_median=float(np.median(live)),
-            drift_detected=bool(ks.pvalue < self._alpha),
+            drift_detected=(
+                bool(ks.pvalue < self._alpha) if kind == "sample" else None
+            ),
+            baseline_kind=kind,
         )

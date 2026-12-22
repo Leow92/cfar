@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 from cfar.exceptions import ValidationError
 
-__all__ = ["RouteArtifact", "CalibrationManifest", "RuntimeGate"]
+__all__ = ["RouteArtifact", "CalibrationManifest", "GateReport", "RuntimeGate"]
 
 
 @dataclass(frozen=True)
@@ -21,7 +21,10 @@ class RouteArtifact:
     ci_low: float
     ci_high: float
     target_pfa: float
-    simulated_pfa: float
+    reference_pfa: float
+    """PFA of ``threshold`` on the reference distribution it was derived
+    from (calibration sample or fitted-model draw) — near ``target_pfa``
+    by construction; not independent validation."""
     method: str
     n_samples: int
     n_simulations: int
@@ -37,6 +40,23 @@ class RouteArtifact:
     that produced it — if the prompt changes, the manifest is stale and
     must be recalibrated. Recording it makes that checkable.
     """
+    n_tail_exceedances: int = 0
+    """Tail exceedances behind the GPD fit (EVT only; 0 otherwise)."""
+    tail_extrapolated: bool = False
+    """False when the EVT estimator fell back to the empirical quantile
+    because the tail was too thin to fit — no extrapolation happened."""
+    scorer: dict[str, str] | None = None
+    """Scorer identity for deployment verification, e.g. model + version,
+    channel/adapter, prompt hash, calibration dataset hash. Verify with
+    :meth:`CalibrationManifest.verify_identity` before deploying."""
+    h0_sample: list[float] | None = field(default=None, repr=False)
+    """Raw baseline H0 score sample — the drift monitor's genuine two-sample
+    reference. Legacy manifests store only the 101-point fingerprint."""
+
+    @property
+    def simulated_pfa(self) -> float:
+        """Deprecated alias for :attr:`reference_pfa`."""
+        return self.reference_pfa
 
 
 @dataclass
@@ -61,7 +81,13 @@ class CalibrationManifest:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "CalibrationManifest":
-        """Rebuild a manifest from its dictionary representation."""
+        """Rebuild a manifest from its dictionary representation.
+
+        Accepts manifests written by older cfar versions: the pre-0.4 key
+        ``simulated_pfa`` maps to :attr:`RouteArtifact.reference_pfa`, and
+        the 0.4 fields (tail exceedances, extrapolation flag, scorer
+        identity, raw H0 sample) default when absent.
+        """
         try:
             routes = {
                 name: RouteArtifact(
@@ -70,7 +96,11 @@ class CalibrationManifest:
                     ci_low=float(item["ci_low"]),
                     ci_high=float(item["ci_high"]),
                     target_pfa=float(item["target_pfa"]),
-                    simulated_pfa=float(item["simulated_pfa"]),
+                    reference_pfa=float(
+                        item["reference_pfa"]
+                        if "reference_pfa" in item
+                        else item["simulated_pfa"]
+                    ),
                     method=str(item["method"]),
                     n_samples=int(item["n_samples"]),
                     n_simulations=int(item["n_simulations"]),
@@ -84,6 +114,18 @@ class CalibrationManifest:
                     },
                     prompt=(
                         None if item.get("prompt") is None else str(item["prompt"])
+                    ),
+                    n_tail_exceedances=int(item.get("n_tail_exceedances", 0)),
+                    tail_extrapolated=bool(item.get("tail_extrapolated", False)),
+                    scorer=(
+                        None
+                        if item.get("scorer") is None
+                        else {str(k): str(v) for k, v in item["scorer"].items()}
+                    ),
+                    h0_sample=(
+                        None
+                        if item.get("h0_sample") is None
+                        else [float(v) for v in item["h0_sample"]]
                     ),
                 )
                 for name, item in data["routes"].items()
@@ -100,6 +142,43 @@ class CalibrationManifest:
             )
         except KeyError as exc:
             raise ValidationError(f"manifest is missing required field: {exc}") from exc
+
+    def verify_identity(
+        self, expected: Mapping[str, Mapping[str, str]]
+    ) -> list[str]:
+        """Diff the recorded scorer identity against what you intend to deploy.
+
+        Args:
+            expected: mapping of route name to the identity entries you are
+                about to deploy — e.g. ``{"router": {"model": "d3-edge",
+                "prompt_sha256": "..."}}``. Only keys you list are checked;
+                a missing recorded entry or a value mismatch is reported.
+
+        Returns:
+            Human-readable mismatch strings; an empty list means every
+            checked entry matches the recorded calibration identity.
+        """
+        mismatches: list[str] = []
+        for route, entries in expected.items():
+            artifact = self.routes.get(route)
+            if artifact is None:
+                mismatches.append(
+                    f"route {route!r}: not present in the manifest"
+                )
+                continue
+            recorded = artifact.scorer or {}
+            for key, value in entries.items():
+                if key not in recorded:
+                    mismatches.append(
+                        f"route {route!r}: identity key {key!r} was not recorded "
+                        "at calibration time"
+                    )
+                elif str(recorded[key]) != str(value):
+                    mismatches.append(
+                        f"route {route!r}: {key} mismatch — calibrated with "
+                        f"{recorded[key]!r}, deploying {value!r}"
+                    )
+        return mismatches
 
     def save(self, path: str | Path) -> Path:
         """Serialize the manifest to a JSON file and return its path."""
@@ -123,11 +202,37 @@ class CalibrationManifest:
         return cls.from_dict(data)
 
 
+@dataclass(frozen=True)
+class GateReport:
+    """Structured outcome of :meth:`RuntimeGate.evaluate_detailed`.
+
+    ``complete`` is True only when every calibrated route was scored, no
+    unknown routes appeared, and no score was invalid — the precondition
+    for the calibrated false-alarm budget to mean anything at runtime.
+    """
+
+    triggered_routes: list[str]
+    """Calibrated routes whose score exceeded their threshold, best first."""
+    unchecked_calibrated_routes: list[str]
+    """Calibrated routes that received no score — fail-open risk: the gate
+    cannot check them, so their false-alarm and recall guarantees do not
+    apply to this call."""
+    unknown_routes: list[str]
+    """Routes in the score mapping that are absent from the manifest."""
+    invalid_routes: list[str]
+    """Routes whose score was non-numeric or outside [0, 1]."""
+    complete: bool
+    """True when ``unchecked``, ``unknown`` and ``invalid`` are all empty."""
+
+
 class RuntimeGate:
     """Latency-critical route gate backed by a pre-cached threshold dict.
 
     Lookup is a plain ``dict`` access per route, keeping ``evaluate()`` in the
-    microsecond range. Scores for routes absent from the manifest are ignored.
+    microsecond range. Scores for routes absent from the manifest are ignored
+    by ``evaluate()``; use :meth:`evaluate_detailed` (or ``strict=True``) when
+    a missing calibrated route must not pass silently — for guardrails that
+    is a fail-open condition.
     """
 
     def __init__(self, manifest: CalibrationManifest) -> None:
@@ -150,8 +255,53 @@ class RuntimeGate:
         """Build a gate directly from a manifest JSON file."""
         return cls(CalibrationManifest.load(path))
 
-    def evaluate(
+    def evaluate_detailed(
         self, scores: Mapping[str, float], min_margin: float = 0.0
+    ) -> GateReport:
+        """Evaluate and return a structured report instead of only triggers.
+
+        Unlike :meth:`evaluate`, invalid scores are collected into
+        ``invalid_routes`` instead of raising, and routes are classified as
+        triggered / unchecked / unknown so a fail-open call is visible.
+        """
+        if min_margin < 0.0:
+            raise ValidationError(f"min_margin must be >= 0, got {min_margin}")
+        thresholds = self._thresholds
+        triggered: list[tuple[str, float]] = []
+        invalid: list[str] = []
+        for route, score in scores.items():
+            threshold = thresholds.get(route)
+            if threshold is None:
+                continue
+            try:
+                value = float(score)
+            except (TypeError, ValueError):
+                invalid.append(route)
+                continue
+            if value != value or value < 0.0 or value > 1.0:
+                invalid.append(route)
+                continue
+            if value > threshold:
+                triggered.append((route, value))
+        unchecked = sorted(set(thresholds) - set(scores))
+        unknown = sorted(set(scores) - set(thresholds))
+        triggered.sort(key=lambda item: item[1], reverse=True)
+        if min_margin > 0.0 and triggered:
+            floor = triggered[0][1] - min_margin
+            triggered = [item for item in triggered if item[1] >= floor]
+        return GateReport(
+            triggered_routes=[route for route, _ in triggered],
+            unchecked_calibrated_routes=unchecked,
+            unknown_routes=unknown,
+            invalid_routes=invalid,
+            complete=not (unchecked or unknown or invalid),
+        )
+
+    def evaluate(
+        self,
+        scores: Mapping[str, float],
+        min_margin: float = 0.0,
+        strict: bool = False,
     ) -> list[str]:
         """Return triggered routes sorted by descending score.
 
@@ -162,13 +312,23 @@ class RuntimeGate:
         Args:
             scores: mapping of route name to a confidence score in ``[0, 1]``.
             min_margin: minimum score relative to the top triggered route.
+            strict: when True, raise if any calibrated route received no
+                score — the fail-open guard for production gateways.
 
         Returns:
             Names of triggered routes, best score first.
 
         Raises:
-            ValidationError: on non-numeric or out-of-range scores.
+            ValidationError: on non-numeric or out-of-range scores, or
+                (``strict=True``) on unchecked calibrated routes.
         """
+        if strict:
+            unchecked = sorted(set(self._thresholds) - set(scores))
+            if unchecked:
+                raise ValidationError(
+                    f"strict gate: calibrated routes were not scored: {unchecked}; "
+                    "refusing to evaluate partially (fail-open risk)"
+                )
         if min_margin < 0.0:
             raise ValidationError(f"min_margin must be >= 0, got {min_margin}")
         thresholds = self._thresholds

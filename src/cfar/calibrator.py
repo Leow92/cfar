@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,6 +52,13 @@ def _validate_h1(scores: ArrayLike) -> np.ndarray:
 def _route_advisories(result: EstimationResult, h1_recall: float | None) -> list[str]:
     """Human-readable advisory strings for one calibrated route."""
     advisories: list[str] = []
+    if result.method == "evt_montecarlo" and not result.tail_extrapolated:
+        advisories.append(
+            f"tail had only {result.n_tail_exceedances} exceedances (minimum "
+            f"10 for a GPD fit); the threshold is the EMPIRICAL quantile "
+            "with no tail extrapolation. Collect more calibration samples "
+            "before trusting the extreme tail."
+        )
     if h1_recall is not None and h1_recall < _H1_RECALL_TARGET:
         advisories.append(
             f"H1 recall {h1_recall:.3f} is below the {_H1_RECALL_TARGET:.2f} target; "
@@ -222,7 +230,7 @@ class CalibrationEvidence:
         m = self.manifest
         header = (
             f"{'Route':<20} {'Target PFA':>11} {'Threshold':>11} "
-            f"{'95% CI':<23} {'Sim PFA':>9} {'H1 Recall':>10}"
+            f"{'95% CI':<23} {'Ref PFA':>9} {'H1 Recall':>10}"
         )
         major = "=" * len(header)
         minor = "-" * len(header)
@@ -232,7 +240,7 @@ class CalibrationEvidence:
             ci = f"[{artifact.ci_low:.4f}, {artifact.ci_high:.4f}]"
             lines.append(
                 f"{route:<20} {artifact.target_pfa:>11.4f} {artifact.threshold:>11.4f} "
-                f"{ci:<23} {artifact.simulated_pfa:>9.4f} {recall:>10}"
+                f"{ci:<23} {artifact.reference_pfa:>9.4f} {recall:>10}"
             )
         lines.append(minor)
         flagged = [(route, items) for route, items in self.advisories.items() if items]
@@ -254,15 +262,21 @@ class CalibrationEvidence:
         """Serialize the calibration manifest to JSON and return its path."""
         return self.manifest.save(path)
 
-    def export_report(self, path: str | Path) -> Path:
-        """Write a self-contained HTML audit report with inline SVG histograms."""
+    def export_report(self, path: str | Path, *, include_prompt: bool = False) -> Path:
+        """Write a self-contained HTML audit report with inline SVG histograms.
+
+        The prompt is rendered as its SHA-256 hash by default; pass
+        ``include_prompt=True`` to also render the raw prompt text (it may
+        contain secrets or personal data — opt in deliberately).
+        """
         target = Path(path)
         if target.parent and not target.parent.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self._render_report(), encoding="utf-8")
+        target.write_text(self._render_report(include_prompt=include_prompt),
+                          encoding="utf-8")
         return target
 
-    def _render_report(self) -> str:
+    def _render_report(self, *, include_prompt: bool = False) -> str:
         esc = html.escape
         m = self.manifest
         budget = "unset" if m.system_pfa_budget is None else f"{m.system_pfa_budget:.4f}"
@@ -276,6 +290,17 @@ class CalibrationEvidence:
         for route, artifact in m.routes.items():
             parts.append(f"<section class='route'><h2>{esc(route)}</h2>")
             parts.append(self._cards(artifact))
+            if artifact.prompt is not None:
+                digest = hashlib.sha256(artifact.prompt.encode("utf-8")).hexdigest()
+                parts.append(
+                    f"<div class='card'><div class='k'>Prompt SHA-256</div>"
+                    f"<div class='v'>{esc(digest[:16])}&hellip;</div></div>"
+                )
+                if include_prompt:
+                    parts.append(
+                        "<details><summary>Raw prompt (opted in)</summary>"
+                        f"<pre>{esc(artifact.prompt)}</pre></details>"
+                    )
             for item in self.advisories.get(route, []):
                 parts.append(f"<div class='advisory'>{esc(item)}</div>")
             h1 = self.h1_scores.get(route)
@@ -301,14 +326,14 @@ class CalibrationEvidence:
                 f"<td>{esc(route)}</td><td>{esc(artifact.method)}</td>"
                 f"<td>{artifact.target_pfa:.4f}</td><td>{artifact.threshold:.4f}</td>"
                 f"<td>[{artifact.ci_low:.4f}, {artifact.ci_high:.4f}]</td>"
-                f"<td>{artifact.simulated_pfa:.4f}</td><td>{recall}</td>"
+                f"<td>{artifact.reference_pfa:.4f}</td><td>{recall}</td>"
                 f"<td>{artifact.ks_pvalue:.4g}</td>"
                 "</tr>"
             )
         return (
             "<table><thead><tr>"
             "<th>Route</th><th>Method</th><th>Target PFA</th>"
-            "<th>Threshold &gamma;</th><th>95% CI</th><th>Sim PFA</th>"
+            "<th>Threshold &gamma;</th><th>95% CI</th><th>Ref PFA</th>"
             "<th>H1 Recall</th><th>KS p</th>"
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         )
@@ -319,10 +344,11 @@ class CalibrationEvidence:
             ("Threshold (\u03b3)", f"{artifact.threshold:.4f}"),
             ("95% CI", f"[{artifact.ci_low:.4f}, {artifact.ci_high:.4f}]"),
             ("Target PFA", f"{artifact.target_pfa:.4f}"),
-            ("Simulated PFA", f"{artifact.simulated_pfa:.4f}"),
+            ("Reference PFA", f"{artifact.reference_pfa:.4f}"),
             ("H1 Recall", "-" if artifact.h1_recall is None else f"{artifact.h1_recall:.4f}"),
             ("KS p-value", f"{artifact.ks_pvalue:.4g}"),
             ("Method", artifact.method),
+            ("Tail extrapolated", "yes" if artifact.tail_extrapolated else "no (empirical)"),
             ("Calibration samples", f"{artifact.n_samples:,}"),
             ("MC simulations", f"{artifact.n_simulations:,}"),
         ]
@@ -383,6 +409,7 @@ class MultiRouteCalibrator:
         h1_scores: Mapping[str, ArrayLike] | None = None,
         *,
         prompts: Mapping[str, str] | None = None,
+        scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
     ) -> CalibrationEvidence:
         """Calibrate every route and return auditable :class:`CalibrationEvidence`.
 
@@ -394,6 +421,12 @@ class MultiRouteCalibrator:
                 prompt behind its scorer; recorded in the manifest for the
                 audit trail (the threshold is only valid for the prompt that
                 produced it).
+            scorer_identity: optional mapping of route name to identity
+                entries (model + version, channel, dataset hash, ...) for
+                deployment verification via
+                :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
+                When a prompt is recorded, its SHA-256 is added to the
+                identity automatically.
 
         Returns:
             :class:`CalibrationEvidence` with thresholds, advisories, manifest,
@@ -426,6 +459,32 @@ class MultiRouteCalibrator:
                     raise ValidationError(
                         f"prompt for route {route!r} must be a non-empty string"
                     )
+        if scorer_identity is not None:
+            if not isinstance(scorer_identity, Mapping):
+                raise ValidationError(
+                    "scorer_identity must be a mapping of route name to identity entries"
+                )
+            unknown = sorted(set(scorer_identity) - set(h0_scores))
+            if unknown:
+                raise ValidationError(
+                    f"scorer_identity contains routes absent from h0_scores: {unknown}"
+                )
+            for route, entries in scorer_identity.items():
+                if not isinstance(entries, Mapping) or not entries:
+                    raise ValidationError(
+                        f"scorer_identity for route {route!r} must be a non-empty "
+                        "mapping of identity key to value"
+                    )
+                for key, value in entries.items():
+                    if not isinstance(key, str) or not key.strip():
+                        raise ValidationError(
+                            f"scorer_identity for route {route!r} has an empty key"
+                        )
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValidationError(
+                            f"scorer_identity for route {route!r} key {key!r} "
+                            "must be a non-empty string"
+                        )
         route_pfas = self._resolve_route_pfas(h0_scores)
         artifacts: dict[str, RouteArtifact] = {}
         advisories: dict[str, list[str]] = {}
@@ -449,13 +508,23 @@ class MultiRouteCalibrator:
                 h1_recall = float(np.mean(h1_arr > result.threshold))
             advisories[route] = _route_advisories(result, h1_recall)
             fingerprint = np.percentile(h0_arr, np.linspace(0.0, 100.0, 101))
+            prompt = None if prompts is None else prompts.get(route)
+            identity = None
+            if scorer_identity is not None or prompt is not None:
+                identity = dict(scorer_identity.get(route, {})) if scorer_identity else {}
+                if prompt is not None and "prompt_sha256" not in identity:
+                    identity["prompt_sha256"] = hashlib.sha256(
+                        prompt.encode("utf-8")
+                    ).hexdigest()
+                if not identity:
+                    identity = None
             artifacts[route] = RouteArtifact(
                 route=route,
                 threshold=result.threshold,
                 ci_low=result.ci_low,
                 ci_high=result.ci_high,
                 target_pfa=result.target_pfa,
-                simulated_pfa=result.simulated_pfa,
+                reference_pfa=result.reference_pfa,
                 method=result.method,
                 n_samples=result.n_samples,
                 n_simulations=result.n_simulations,
@@ -463,7 +532,11 @@ class MultiRouteCalibrator:
                 h1_recall=h1_recall,
                 h0_quantiles=[float(v) for v in fingerprint],
                 tail_params=dict(result.tail_params),
-                prompt=None if prompts is None else prompts.get(route),
+                prompt=prompt,
+                n_tail_exceedances=result.n_tail_exceedances,
+                tail_extrapolated=result.tail_extrapolated,
+                scorer=identity,
+                h0_sample=[float(v) for v in h0_arr],
             )
             h0_arrays[route] = h0_arr
             h1_arrays[route] = h1_arr

@@ -10,8 +10,10 @@ adapter::
 
 The harness runs each scorer over your datasets, calibrates cutoffs, and
 ranks candidate scorers by H1 recall at a fixed false-alarm budget. Because
-the same ``ScoreFn`` is used offline and at runtime, the calibrated threshold
-can never drift away from the scoring path that produced it.
+the same ``ScoreFn`` is used offline and at runtime, the threshold is
+derived from the exact scoring path that runs in production — record the
+scorer identity (``scorer_identity=``) and monitor drift to detect when
+that pairing breaks.
 
 Labeled datasets in the ``{"case", "label"}`` schema (see
 :mod:`cfar.dataset`) are accepted directly via :func:`calibrate_from_dataset`
@@ -219,6 +221,7 @@ def _calibrate_texts(
     tail_fraction: float,
     random_state: int | np.random.Generator | None,
     prompts: Mapping[str, str] | None = None,
+    scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
 ) -> CalibrationEvidence:
     """Score the text datasets with the given scorers and calibrate."""
     h0_scores, h1_scores = _score_datasets(route_fns, h0, h1, name=name)
@@ -226,7 +229,10 @@ def _calibrate_texts(
         target_pfa, system_pfa, method,
         n_simulations, n_bootstrap, tail_fraction, random_state,
     )
-    return calibrator.calibrate(h0_scores, h1_scores=h1_scores, prompts=prompts)
+    return calibrator.calibrate(
+        h0_scores, h1_scores=h1_scores, prompts=prompts,
+        scorer_identity=scorer_identity,
+    )
 
 
 def calibrate_from_texts(
@@ -242,6 +248,7 @@ def calibrate_from_texts(
     tail_fraction: float = 0.15,
     random_state: int | np.random.Generator | None = 42,
     prompts: Mapping[str, str] | None = None,
+    scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
 ) -> CalibrationEvidence:
     """Score the text datasets with your scorers and calibrate cutoffs.
 
@@ -261,8 +268,9 @@ def calibrate_from_texts(
         target_pfa: per-route false-alarm budget (float or per-route
             mapping) — mutually exclusive with ``system_pfa``.
         system_pfa: joint Sidak family-wise budget split across routes.
-        method, n_simulations, n_bootstrap, tail_fraction, random_state, prompts:
-            forwarded to :class:`~cfar.calibrator.MultiRouteCalibrator`.
+        method, n_simulations, n_bootstrap, tail_fraction, random_state, prompts,
+        scorer_identity: forwarded to
+            :class:`~cfar.calibrator.MultiRouteCalibrator`.
 
     Returns:
         :class:`~cfar.calibrator.CalibrationEvidence` (thresholds, summary,
@@ -279,6 +287,7 @@ def calibrate_from_texts(
         n_simulations=n_simulations, n_bootstrap=n_bootstrap,
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=prompts,
+        scorer_identity=scorer_identity,
     )
 
 
@@ -289,6 +298,7 @@ def calibrate_from_dataset(
     route: str,
     signal_label: str,
     prompt: str | None = None,
+    scorer_identity: Mapping[str, str] | None = None,
     target_pfa: float | Mapping[str, float] | None = None,
     system_pfa: float | None = None,
     method: Any = "evt_montecarlo",
@@ -316,6 +326,10 @@ def calibrate_from_dataset(
             recorded in the manifest — the threshold is only valid for the
             prompt that produced it, so changing the prompt means
             recalibrating.
+        scorer_identity: optional flat mapping of identity entries for the
+            single route (model + version, channel, dataset hash, ...);
+            recorded for deployment verification via
+            :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
         target_pfa, system_pfa, method, n_simulations, n_bootstrap,
         tail_fraction, random_state: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
@@ -338,6 +352,7 @@ def calibrate_from_dataset(
         n_simulations=n_simulations, n_bootstrap=n_bootstrap,
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=None if prompt is None else {route: prompt},
+        scorer_identity=None if scorer_identity is None else {route: dict(scorer_identity)},
     )
 
 
@@ -354,16 +369,26 @@ def _wilson_ci(successes: float, n: int, z: float = 1.96) -> tuple[float, float]
 
 @dataclass
 class ScorerRanking:
-    """One candidate's evaluation: evidence plus ranking metrics."""
+    """One candidate's evaluation: evidence plus ranking metrics.
+
+    Two recall aggregates are reported because they answer different
+    questions: ``mean_h1_recall`` is the **macro** average (unweighted mean
+    of per-route recalls — every route counts equally), ``micro_recall`` is
+    the **pooled** proportion (all H1 cases together — every case counts
+    equally). The Wilson interval attaches to the micro estimate only.
+    Per-route recalls live in ``evidence``.
+    """
 
     name: str
     evidence: CalibrationEvidence
     mean_h1_recall: float
-    """Mean H1 recall across routes that provided an H1 sample."""
+    """Macro average of per-route H1 recalls (routes weighted equally)."""
+    micro_recall: float
+    """Micro (pooled) H1 recall across all routes' H1 samples."""
     recall_ci_low: float
-    """Lower bound of the pooled 95% Wilson interval on H1 recall."""
+    """Lower bound of the 95% Wilson interval on the micro (pooled) recall."""
     recall_ci_high: float
-    """Upper bound of the pooled 95% Wilson interval on H1 recall."""
+    """Upper bound of the 95% Wilson interval on the micro (pooled) recall."""
     worst_h1_recall: float
     """Lowest per-route H1 recall — the weakest link of the candidate."""
     n_advisories: int
@@ -407,8 +432,8 @@ class ScorerComparison:
     def summary(self) -> str:
         """Fixed-width ASCII table of the ranking."""
         header = (
-            f"{'Candidate':<28} {'Mean Recall':>12} {'Recall 95% CI':<19} "
-            f"{'Worst Recall':>13} {'Advisories':>11}  Thresholds"
+            f"{'Candidate':<28} {'Macro Rec':>9} {'Micro Rec':>9} "
+            f"{'Micro 95% CI':<19} {'Worst Rec':>9} {'Adv':>4}  Thresholds"
         )
         major = "=" * len(header)
         minor = "-" * len(header)
@@ -419,8 +444,9 @@ class ScorerComparison:
             )
             ci = f"[{ranking.recall_ci_low:.4f}, {ranking.recall_ci_high:.4f}]"
             lines.append(
-                f"{ranking.name:<28} {ranking.mean_h1_recall:>12.4f} {ci:<19} "
-                f"{ranking.worst_h1_recall:>13.4f} {ranking.n_advisories:>11d}  {thresholds}"
+                f"{ranking.name:<28} {ranking.mean_h1_recall:>9.4f} "
+                f"{ranking.micro_recall:>9.4f} {ci:<19} "
+                f"{ranking.worst_h1_recall:>9.4f} {ranking.n_advisories:>4d}  {thresholds}"
             )
         if self.failures:
             lines.append("Failed candidates (not ranked):")
@@ -430,14 +456,18 @@ class ScorerComparison:
         budget = self._budget_label()
         lines.append(
             f"Budget: {budget} - PFA targeted on the fitted H0 model "
-            "(check advisories); ranked by mean H1 recall, then fewest "
-            "advisories. Candidates whose recall CIs overlap are not "
-            "distinguishable at this H1 sample size."
+            "(check advisories); ranked by macro H1 recall, then fewest "
+            "advisories. The 95% CI is on the micro (pooled) recall; "
+            "non-overlapping CIs imply separation, but overlapping CIs "
+            "are inconclusive — candidates share the same H1 texts, so "
+            "use a paired test for a decisive comparison."
         )
         return "\n".join(lines)
 
     def _budget_label(self) -> str:
-        manifest = self.best.evidence.manifest
+        if not self.rankings:
+            return "unset (no calibratable candidate)"
+        manifest = self.rankings[0].evidence.manifest
         if manifest.system_pfa_budget is not None:
             return f"system_pfa={manifest.system_pfa_budget:.4f} (Sidak FWER)"
         pfas = ", ".join(
@@ -502,6 +532,7 @@ def _rank_candidates(
                 name=str(name),
                 evidence=evidence,
                 mean_h1_recall=float(np.mean(recalls)),
+                micro_recall=float(successes / n_h1),
                 recall_ci_low=ci_low,
                 recall_ci_high=ci_high,
                 worst_h1_recall=float(np.min(recalls)),
@@ -533,11 +564,12 @@ def compare_scorers(
 ) -> ScorerComparison:
     """Evaluate candidate scorers on the same data and rank them best-first.
 
-    Every candidate is calibrated on the same H0/H1 texts under the same
-    false-alarm budget, so the per-route PFA is held by construction and the
-    ranking is driven by how well each scorer separates signal from benign
-    traffic: candidates are ordered by mean H1 recall (higher is better),
-    then by fewest calibration advisories.
+    Every candidate is calibrated on the same H0/H1 texts targeting the same
+    per-route PFA budget, so the ranking is driven by how well each scorer
+    separates signal from benign traffic: candidates are ordered by macro
+    H1 recall (higher is better), then by fewest calibration advisories.
+    The realized false-alarm rate on fresh traffic is a property of each
+    candidate's score distribution — validate it on held-out H0 data.
 
     Args:
         candidates: mapping of candidate name to either a :class:`ScoreFn`

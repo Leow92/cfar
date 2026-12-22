@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 
@@ -117,7 +118,7 @@ class TestMultiRouteCalibrator:
         loaded = CalibrationManifest.load(path)
         assert loaded == evidence.manifest
         raw = json.loads(path.read_text())
-        assert raw["cfar_version"] == "0.3.1"
+        assert raw["cfar_version"] == "0.4.0"
         assert raw["system_pfa_budget"] is None
         assert len(raw["routes"]["intent_router"]["h0_quantiles"]) == 101
 
@@ -134,6 +135,26 @@ class TestMultiRouteCalibrator:
         assert "</html>" in report
         for forbidden in ("<script", "href=", "src="):
             assert forbidden not in report
+
+    def test_export_report_hashes_prompt_by_default(self, tmp_path):
+        prompt = "Grade the risk of this transaction."
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), prompts={"intent_router": prompt}
+        )
+        report = evidence.export_report(tmp_path / "report.html").read_text()
+        assert "Prompt SHA-256" in report
+        assert prompt not in report  # raw prompt is opt-in only
+
+    def test_export_report_includes_prompt_when_opted_in(self, tmp_path):
+        prompt = "Grade the risk of this transaction."
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), prompts={"intent_router": prompt}
+        )
+        report = evidence.export_report(
+            tmp_path / "report.html", include_prompt=True
+        ).read_text()
+        assert "Prompt SHA-256" in report
+        assert prompt in report
 
 
 class TestPromptRecording:
@@ -167,6 +188,130 @@ class TestPromptRecording:
             MultiRouteCalibrator(target_pfa=0.05).calibrate(
                 make_h0_scores(), prompts={"guardrail": "  "}
             )
+
+
+class TestScorerIdentity:
+    def test_identity_recorded_and_verified(self):
+        identity = {"intent_router": {"model": "d3-edge", "channel": "verbalized"}}
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), scorer_identity=identity
+        )
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.scorer == {"model": "d3-edge", "channel": "verbalized"}
+        assert evidence.manifest.routes["guardrail"].scorer is None
+        assert evidence.manifest.verify_identity(identity) == []
+        mismatches = evidence.manifest.verify_identity(
+            {"intent_router": {"model": "other-model"}}
+        )
+        assert len(mismatches) == 1
+        assert "mismatch" in mismatches[0]
+        assert "d3-edge" in mismatches[0]
+
+    def test_verify_identity_reports_missing_route_and_unrecorded_key(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
+        mismatches = evidence.manifest.verify_identity(
+            {"nonexistent": {"model": "x"}, "intent_router": {"model": "x"}}
+        )
+        assert len(mismatches) == 2
+        assert any("not present in the manifest" in m for m in mismatches)
+        assert any("was not recorded" in m for m in mismatches)
+
+    def test_prompt_hash_auto_recorded_in_identity(self):
+        prompt = "Is this email a bill? Answer with a confidence."
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), prompts={"intent_router": prompt}
+        )
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.scorer is not None
+        assert set(artifact.scorer) == {"prompt_sha256"}
+        assert artifact.scorer["prompt_sha256"] == hashlib.sha256(
+            prompt.encode("utf-8")
+        ).hexdigest()
+
+    def test_identity_survives_manifest_roundtrip(self, tmp_path):
+        identity = {"intent_router": {"model": "d3-edge"}}
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), scorer_identity=identity
+        )
+        loaded = CalibrationManifest.load(evidence.save_manifest(tmp_path / "m.json"))
+        assert loaded.verify_identity(identity) == []
+        assert loaded.verify_identity({"intent_router": {"model": "changed"}})
+
+    def test_identity_validation(self):
+        calibrator = MultiRouteCalibrator(target_pfa=0.05)
+        with pytest.raises(ValidationError, match="absent from h0_scores"):
+            calibrator.calibrate(make_h0_scores(), scorer_identity={"nope": {"model": "x"}})
+        with pytest.raises(ValidationError, match="non-empty"):
+            calibrator.calibrate(make_h0_scores(), scorer_identity={"intent_router": {}})
+        with pytest.raises(ValidationError, match="non-empty string"):
+            calibrator.calibrate(
+                make_h0_scores(), scorer_identity={"intent_router": {"model": 3}}
+            )
+
+
+class TestTailExtrapolation:
+    def test_thin_tail_advisory_and_fields(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"intent_router": h0(n=40, seed=11)}
+        )
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.tail_extrapolated is False
+        assert 0 <= artifact.n_tail_exceedances < 10
+        assert any("EMPIRICAL" in a for a in evidence.advisories["intent_router"])
+
+    def test_normal_tail_extrapolated_without_advisory(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.tail_extrapolated is True
+        assert artifact.n_tail_exceedances >= 10
+        assert not any("EMPIRICAL" in a for a in evidence.advisories["intent_router"])
+
+    def test_simulated_pfa_alias_on_artifact(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.simulated_pfa == artifact.reference_pfa
+
+    def test_h0_sample_recorded_for_drift_monitor(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.h0_sample is not None
+        assert len(artifact.h0_sample) == 2000
+        assert artifact.h0_sample == pytest.approx(list(h0(seed=11)))
+
+
+class TestLegacyManifest:
+    def test_pre_0_4_manifest_json_loads(self):
+        legacy = {
+            "cfar_version": "0.3.1",
+            "created_at": "2025-01-01T00:00:00+00:00",
+            "system_pfa_budget": None,
+            "routes": {
+                "intent_router": {
+                    "route": "intent_router",
+                    "threshold": 0.8,
+                    "ci_low": 0.7,
+                    "ci_high": 0.9,
+                    "target_pfa": 0.05,
+                    "simulated_pfa": 0.0512,
+                    "method": "evt_montecarlo",
+                    "n_samples": 2000,
+                    "n_simulations": 100_000,
+                    "ks_pvalue": 0.9,
+                    "h1_recall": None,
+                    "h0_quantiles": [0.1] * 101,
+                    "tail_params": {},
+                }
+            },
+        }
+        manifest = CalibrationManifest.from_dict(legacy)
+        artifact = manifest.routes["intent_router"]
+        assert artifact.reference_pfa == pytest.approx(0.0512)
+        assert artifact.simulated_pfa == artifact.reference_pfa
+        assert artifact.tail_extrapolated is False
+        assert artifact.n_tail_exceedances == 0
+        assert artifact.scorer is None
+        assert artifact.h0_sample is None
+        assert artifact.prompt is None
 
 
 class TestThresholdCalibrator:
@@ -207,6 +352,45 @@ class TestRuntimeGate:
     def test_unknown_routes_ignored(self):
         gate = RuntimeGate(self._evidence().manifest)
         assert gate.evaluate({"unknown_route": 0.99}) == []
+
+    def test_evaluate_detailed_classifies_every_route(self):
+        evidence = self._evidence()
+        gate = RuntimeGate(evidence.manifest)
+        ta = evidence.thresholds["a"]
+        report = gate.evaluate_detailed(
+            {"a": ta + 0.01, "unknown_route": 0.99}
+        )
+        assert report.triggered_routes == ["a"]
+        assert report.unchecked_calibrated_routes == ["b"]
+        assert report.unknown_routes == ["unknown_route"]
+        assert report.invalid_routes == []
+        assert report.complete is False
+
+    def test_evaluate_detailed_collects_invalid_scores(self):
+        gate = RuntimeGate(self._evidence().manifest)
+        report = gate.evaluate_detailed({"a": "not-a-number", "b": 0.01})
+        assert report.invalid_routes == ["a"]
+        assert report.triggered_routes == []
+        assert report.complete is False
+
+    def test_evaluate_detailed_complete_when_fully_scored(self):
+        evidence = self._evidence()
+        gate = RuntimeGate(evidence.manifest)
+        ta = evidence.thresholds["a"]
+        report = gate.evaluate_detailed({"a": ta + 0.01, "b": 0.01})
+        assert report.triggered_routes == ["a"]
+        assert report.unchecked_calibrated_routes == []
+        assert report.unknown_routes == []
+        assert report.invalid_routes == []
+        assert report.complete is True
+
+    def test_strict_raises_on_unchecked_calibrated_routes(self):
+        evidence = self._evidence()
+        gate = RuntimeGate(evidence.manifest)
+        ta = evidence.thresholds["a"]
+        with pytest.raises(ValidationError, match="strict"):
+            gate.evaluate({"a": ta + 0.01}, strict=True)
+        assert gate.evaluate({"a": ta + 0.01, "b": 0.01}, strict=True) == ["a"]
 
     def test_invalid_scores_rejected(self):
         gate = RuntimeGate(self._evidence().manifest)
