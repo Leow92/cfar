@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import zlib
 
 import numpy as np
@@ -274,6 +275,26 @@ class TestCompareScorersOnDataset:
         assert by_name["good"].evidence.manifest.routes[ROUTE].prompt == "prompt G"
         assert by_name["bad"].evidence.manifest.routes[ROUTE].prompt is None
 
+    def test_candidate_identity_recorded(self):
+        comparison = compare_scorers_on_dataset(
+            {"good": good_scorer(), "bad": bad_scorer()},
+            dataset_records(), route=ROUTE, signal_label="bill",
+            scorer_identity={"good": {"model": "m1"}}, target_pfa=0.05,
+        )
+        by_name = {r.name: r for r in comparison.rankings}
+        assert by_name["good"].evidence.manifest.routes[ROUTE].scorer == {
+            "model": "m1"
+        }
+        assert by_name["bad"].evidence.manifest.routes[ROUTE].scorer is None
+
+    def test_unknown_candidate_identity_rejected(self):
+        with pytest.raises(ValidationError, match="unknown candidates"):
+            compare_scorers_on_dataset(
+                {"good": good_scorer()}, dataset_records(n_benign=100, n_bill=60),
+                route=ROUTE, signal_label="bill",
+                scorer_identity={"missing": {"model": "x"}}, target_pfa=0.05,
+            )
+
     def test_unknown_candidate_prompt_rejected(self):
         with pytest.raises(ValidationError, match="unknown candidates"):
             compare_scorers_on_dataset(
@@ -480,6 +501,54 @@ class TestCompareScorers:
         routes = comparison.best.evidence.manifest.routes
         assert routes["a"].prompt == "shared prompt"
         assert routes["b"].prompt == "shared prompt"
+
+    def test_candidate_identity_recorded(self):
+        comparison = compare_scorers(
+            {"good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            scorer_identity={"good": {ROUTE: {"model": "m1", "channel": "cosine"}}},
+            target_pfa=0.05,
+        )
+        artifact = comparison.best.evidence.manifest.routes[ROUTE]
+        assert artifact.scorer == {"model": "m1", "channel": "cosine"}
+
+    def test_candidate_identity_with_prompt_adds_hash(self):
+        prompt = "Is this a bill?"
+        comparison = compare_scorers(
+            {"good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            prompts={"good": prompt},
+            scorer_identity={"good": {ROUTE: {"model": "m1"}}},
+            target_pfa=0.05,
+        )
+        artifact = comparison.best.evidence.manifest.routes[ROUTE]
+        assert artifact.scorer is not None
+        assert artifact.scorer["model"] == "m1"
+        assert artifact.scorer["prompt_sha256"] == hashlib.sha256(
+            prompt.encode("utf-8")
+        ).hexdigest()
+
+    def test_candidate_identity_validation(self):
+        with pytest.raises(ValidationError, match="unknown candidates"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                scorer_identity={"missing": {ROUTE: {"model": "x"}}},
+                target_pfa=0.05,
+            )
+        with pytest.raises(ValidationError, match="unknown routes"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                scorer_identity={"good": {"nope": {"model": "x"}}},
+                target_pfa=0.05,
+            )
+        with pytest.raises(ValidationError, match="non-empty mapping"):
+            compare_scorers(
+                {"good": good_scorer()}, datasets(), h1_texts=h1_datasets(),
+                scorer_identity={"good": {ROUTE: {}}},
+                target_pfa=0.05,
+            )
 
     def test_unknown_candidate_prompt_rejected(self):
         with pytest.raises(ValidationError, match="unknown candidates"):

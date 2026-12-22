@@ -43,8 +43,21 @@ class RouteArtifact:
     n_tail_exceedances: int = 0
     """Tail exceedances behind the GPD fit (EVT only; 0 otherwise)."""
     tail_extrapolated: bool = False
-    """False when the EVT estimator fell back to the empirical quantile
-    because the tail was too thin to fit — no extrapolation happened."""
+    """True only when the threshold is determined by the fitted tail model
+    (EVT: target quantile inside the modeled tail; Beta: quantile beyond the
+    observed sample). A model being fitted at all is :attr:`model_based` —
+    the two are not synonyms."""
+    model_based: bool = False
+    """True when a fitted parametric model (Beta or GPD) participated in
+    producing the threshold; False for direct empirical quantiles."""
+    requested_tail_fraction: float | None = None
+    """The ``tail_fraction`` requested at calibration time (EVT only)."""
+    actual_tail_fraction: float | None = None
+    """Tail fraction actually used (EVT only); differs from the request when
+    the 0.80-quantile fallback engaged (:attr:`tail_fallback_used`)."""
+    tail_fallback_used: bool = False
+    """True when the requested tail had fewer than 10 exceedances and cfar
+    used the 0.80-quantile tail instead (EVT only); mandatory advisory."""
     scorer: dict[str, str] | None = None
     """Scorer identity for deployment verification, e.g. model + version,
     channel/adapter, prompt hash, calibration dataset hash. Verify with
@@ -117,6 +130,29 @@ class CalibrationManifest:
                     ),
                     n_tail_exceedances=int(item.get("n_tail_exceedances", 0)),
                     tail_extrapolated=bool(item.get("tail_extrapolated", False)),
+                    model_based=bool(
+                        item.get(
+                            "model_based",
+                            # inferable for pre-0.4.1 manifests: a Beta fit or an
+                            # EVT run with simulations used a fitted model
+                            item["method"] == "beta_montecarlo"
+                            or (
+                                item["method"] == "evt_montecarlo"
+                                and int(item["n_simulations"]) > 0
+                            ),
+                        )
+                    ),
+                    requested_tail_fraction=(
+                        None
+                        if item.get("requested_tail_fraction") is None
+                        else float(item["requested_tail_fraction"])
+                    ),
+                    actual_tail_fraction=(
+                        None
+                        if item.get("actual_tail_fraction") is None
+                        else float(item["actual_tail_fraction"])
+                    ),
+                    tail_fallback_used=bool(item.get("tail_fallback_used", False)),
                     scorer=(
                         None
                         if item.get("scorer") is None
@@ -144,19 +180,31 @@ class CalibrationManifest:
             raise ValidationError(f"manifest is missing required field: {exc}") from exc
 
     def verify_identity(
-        self, expected: Mapping[str, Mapping[str, str]]
+        self,
+        expected: Mapping[str, Mapping[str, str]],
+        *,
+        strict: bool = False,
     ) -> list[str]:
         """Diff the recorded scorer identity against what you intend to deploy.
+
+        By default this is a **partial** check: only the routes and keys you
+        list in ``expected`` are compared, so an empty result means "every
+        entry I checked matches" — not "the deployment is fully verified".
+        Pass ``strict=True`` for complete coverage: every calibrated route
+        must appear in ``expected``, and every identity key recorded at
+        calibration time must be checked.
 
         Args:
             expected: mapping of route name to the identity entries you are
                 about to deploy — e.g. ``{"router": {"model": "d3-edge",
-                "prompt_sha256": "..."}}``. Only keys you list are checked;
-                a missing recorded entry or a value mismatch is reported.
+                "prompt_sha256": "..."}}``.
+            strict: when True, also report calibrated routes absent from
+                ``expected`` and recorded identity keys you did not check.
 
         Returns:
             Human-readable mismatch strings; an empty list means every
-            checked entry matches the recorded calibration identity.
+            checked entry matches the recorded calibration identity (and,
+            with ``strict=True``, that coverage is complete).
         """
         mismatches: list[str] = []
         for route, entries in expected.items():
@@ -178,6 +226,18 @@ class CalibrationManifest:
                         f"route {route!r}: {key} mismatch — calibrated with "
                         f"{recorded[key]!r}, deploying {value!r}"
                     )
+            if strict:
+                for key in sorted(set(recorded) - set(entries)):
+                    mismatches.append(
+                        f"strict: route {route!r} recorded identity key "
+                        f"{key!r} was not checked"
+                    )
+        if strict:
+            for route in sorted(set(self.routes) - set(expected)):
+                mismatches.append(
+                    f"strict: calibrated route {route!r} is absent from the "
+                    "expected identity — its deployment is unverified"
+                )
         return mismatches
 
     def save(self, path: str | Path) -> Path:
@@ -313,7 +373,8 @@ class RuntimeGate:
             scores: mapping of route name to a confidence score in ``[0, 1]``.
             min_margin: minimum score relative to the top triggered route.
             strict: when True, raise if any calibrated route received no
-                score — the fail-open guard for production gateways.
+                score, or if any scored route is unknown to the manifest —
+                the fail-open guard for production gateways.
 
         Returns:
             Names of triggered routes, best score first.
@@ -328,6 +389,13 @@ class RuntimeGate:
                 raise ValidationError(
                     f"strict gate: calibrated routes were not scored: {unchecked}; "
                     "refusing to evaluate partially (fail-open risk)"
+                )
+            unknown = sorted(set(scores) - set(self._thresholds))
+            if unknown:
+                raise ValidationError(
+                    f"strict gate: scores contain routes absent from the "
+                    f"manifest: {unknown}; refusing to evaluate (deployment "
+                    "inconsistency — the scorer does not match the calibration)"
                 )
         if min_margin < 0.0:
             raise ValidationError(f"min_margin must be >= 0, got {min_margin}")

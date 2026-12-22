@@ -121,9 +121,9 @@ evidence = calibrate_from_texts(
 # is calibrated under the same budget, so the ranking is driven by H1
 # recall (then fewest advisories); the table reports macro recall (each
 # route counts equally) and micro recall (pooled) with a Wilson 95% CI on
-# the micro estimate — non-overlapping CIs imply separation, overlapping
+# the micro estimate — non-overlapping CIs suggest a difference, overlapping
 # ones are inconclusive (candidates share the same H1 texts, so use a
-# paired test for a decisive comparison)
+# paired test for inference)
 comparison = compare_scorers(
     {"embedding": score_fn, "keywords": keyword_fn},
     h0_texts={"bills": benign_emails},
@@ -348,9 +348,11 @@ entries you declare — `calibrate(..., scorer_identity={"router":
 {"model": "d3-edge", "channel": "probability head"}})` — and the raw H0
 sample: the marriage certificate. Before deploying,
 `manifest.verify_identity(expected)` diffs what you are about to ship
-against what was calibrated and returns every mismatch; `DriftMonitor` is
-the divorce detector — swap the model or prompt without recalibrating and
-live scores stop matching the baseline.
+against what was calibrated and returns every mismatch — by default only
+the entries you list are checked, so pass `strict=True` to also flag
+routes and keys you did not cover; `DriftMonitor` is the divorce detector
+— swap the model or prompt without recalibrating and live scores stop
+matching the baseline.
 
 cfar is agnostic about where the scores come from, but the channels are
 not equal:
@@ -394,9 +396,10 @@ Three honest caveats:
   is planned work.
 - **Legacy manifests (pre-0.4) store only a 101-point percentile
   fingerprint**, not the raw sample. There the monitor reports distances
-  but raises no alarm (`drift_detected is None`, `baseline_kind
-  =="fingerprint"`) — a fingerprint is not a validated null. Recalibrate
-  to get a genuine two-sample baseline.
+  but no p-value and no alarm (`ks_pvalue is None`, `drift_detected is
+  None`, `baseline_kind == "fingerprint"`) — a fingerprint is a set of
+  ordered quantiles, not an i.i.d. sample, so the KS null does not hold.
+  Recalibrate to get a genuine two-sample baseline.
 
 ## Why not hand-tuned thresholds
 
@@ -416,10 +419,12 @@ per score scale — and nobody knows the resulting false-alarm rate.
 - **Not a model library.** You compose your model + task description into
   a `ScoreFn` (or pass raw scores); cfar never loads models or inspects
   text.
-- **Not a scorer fixer.** cfar holds the false-alarm budget exactly and
-  *measures* how well a scorer separates signal from benign traffic (H1
-  recall + advisories). A weak scorer is reported, not repaired — the fix
-  is a better prompt or model, and `compare_scorers` tells you which.
+- **Not a scorer fixer.** cfar enforces the false-alarm budget on the
+  calibration distribution (validate it on held-out H0 data before
+  trusting it) and *measures* how well a scorer separates signal from
+  benign traffic (H1 recall + advisories). A weak scorer is reported, not
+  repaired — the fix is a better prompt or model, and `compare_scorers`
+  tells you which.
 - **Not conformal prediction.** Conformal gives distribution-free coverage
   guarantees for prediction sets and uncertainty bounds; cfar solves the
   binary-gate question — an extreme-tail quantile of the benign

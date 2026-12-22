@@ -9,8 +9,8 @@ calibration time. Two baseline kinds exist:
 * ``"fingerprint"`` — the 101-point percentile fingerprint (legacy
   manifests): distances are reported, but the fingerprint is a set of
   ordered summary statistics, not an i.i.d. sample, so no validated null
-  distribution exists — ``drift_detected`` is ``None`` and no alarm is
-  raised. Recalibrate to obtain a sample-backed baseline.
+  distribution exists — ``ks_pvalue`` and ``drift_detected`` are ``None``
+  and no alarm is raised. Recalibrate to obtain a sample-backed baseline.
 
 Two operational caveats, by design:
 
@@ -45,7 +45,10 @@ class DriftReport:
 
     route: str
     ks_statistic: float
-    ks_pvalue: float
+    ks_pvalue: float | None
+    """Two-sample KS p-value for ``"sample"`` baselines; ``None`` for legacy
+    fingerprint baselines — the null distribution does not hold for ordered
+    quantiles, so no (mis)usable p-value is reported. Distances only."""
     wasserstein_distance: float
     baseline_median: float
     live_median: float
@@ -54,7 +57,7 @@ class DriftReport:
     legacy fingerprint (no validated null distribution — distances only)."""
     baseline_kind: str
     """``"sample"`` (raw baseline, valid KS) or ``"fingerprint"`` (legacy
-    101-point summary; approximate p-value, no alarm)."""
+    101-point summary; distances only, no p-value, no alarm)."""
 
 
 class DriftMonitor:
@@ -143,7 +146,10 @@ class DriftMonitor:
         return DriftReport(
             route=route,
             ks_statistic=float(ks.statistic),
-            ks_pvalue=float(ks.pvalue),
+            # A fingerprint is a deterministic 101-point quantile summary,
+            # not a random sample: the KS null distribution does not hold,
+            # so the p-value would be pseudo-statistics. Distances only.
+            ks_pvalue=float(ks.pvalue) if kind == "sample" else None,
             wasserstein_distance=float(wasserstein),
             baseline_median=float(np.median(baseline)),
             live_median=float(np.median(live)),

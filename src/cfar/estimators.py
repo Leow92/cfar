@@ -74,9 +74,27 @@ class EstimationResult:
     n_tail_exceedances: int = 0
     """Tail exceedances behind the GPD fit (EVT only; 0 otherwise)."""
     tail_extrapolated: bool = False
-    """True when the threshold extrapolates beyond the sample via a fitted
-    tail model; False when the empirical quantile was used (EVT with a too
-    thin tail falls back to the empirical quantile and records this)."""
+    """True only when the threshold is determined by the fitted tail model
+    rather than the empirical body: for EVT, when the target quantile lies
+    inside the modeled tail (``target_pfa < actual_tail_fraction``); for
+    Beta, when the quantile lies beyond the observed sample. A fitted model
+    being involved at all is recorded separately as :attr:`model_based` —
+    the two are not synonyms."""
+    model_based: bool = False
+    """True when a fitted parametric model (Beta or GPD) participated in
+    producing the threshold; False for direct empirical quantiles (including
+    the EVT thin-tail empirical fallback)."""
+    requested_tail_fraction: float | None = None
+    """The ``tail_fraction`` you asked for (EVT only; None otherwise)."""
+    actual_tail_fraction: float | None = None
+    """Tail fraction actually used (EVT only). Differs from the request when
+    the requested tail had fewer than 10 exceedances and the 0.80-quantile
+    fallback engaged (:attr:`tail_fallback_used`); None when no tail was
+    modeled at all (empirical fallback)."""
+    tail_fallback_used: bool = False
+    """True when the requested tail had fewer than 10 exceedances and cfar
+    used the 0.80-quantile tail instead (EVT only). Recorded, never silent:
+    the calibrator attaches a mandatory advisory."""
 
     @property
     def simulated_pfa(self) -> float:
@@ -192,17 +210,26 @@ def _estimate_beta(
         tail_params={"a": float(a), "b": float(b)},
         mc_samples=mc,
         n_tail_exceedances=0,
-        tail_extrapolated=True,
+        tail_extrapolated=bool(threshold > float(scores.max())),
+        model_based=True,
     )
 
 
 def _extract_tail(
     z: np.ndarray, tail_fraction: float
-) -> tuple[float, np.ndarray, float]:
-    """Return ``(u, exceedances, empirical_tail_fraction)`` for logit-space scores."""
+) -> tuple[float, np.ndarray, float, bool]:
+    """Return ``(u, exceedances, empirical_tail_fraction, fallback_used)``.
+
+    When the requested tail has fewer than ``_MIN_TAIL_EXCEEDANCES``
+    exceedances, the 0.80-quantile fallback engages and ``fallback_used`` is
+    True — the caller records it (``tail_fallback_used``) and the calibrator
+    turns it into a mandatory advisory. Never silent.
+    """
     u = float(np.quantile(z, 1.0 - tail_fraction))
     exceedances = z[z > u] - u
+    fallback_used = False
     if exceedances.size < _MIN_TAIL_EXCEEDANCES:
+        fallback_used = True
         u = float(np.quantile(z, 0.80))
         exceedances = z[z > u] - u
     if exceedances.size < 2:
@@ -211,7 +238,7 @@ def _extract_tail(
         )
     if float(exceedances.min()) == float(exceedances.max()):
         raise CalibrationError("degenerate tail: exceedances have zero variance")
-    return u, exceedances, exceedances.size / z.size
+    return u, exceedances, exceedances.size / z.size, fallback_used
 
 
 def _gpd_pwm(x: np.ndarray) -> tuple[float, float]:
@@ -327,7 +354,8 @@ def _estimate_evt(
     rng: np.random.Generator,
 ) -> EstimationResult:
     z = logit(np.clip(scores, _EPS, 1.0 - _EPS))
-    u, exceedances, p_tail = _extract_tail(z, tail_fraction)
+    u, exceedances, p_tail, fallback_used = _extract_tail(z, tail_fraction)
+    requested = float(tail_fraction)
     if exceedances.size < _MIN_TAIL_EXCEEDANCES:
         # Thin tail: a GPD fit on this few exceedances would be statistical
         # decoration, not estimation. Fall back EXPLICITLY to the empirical
@@ -350,6 +378,10 @@ def _estimate_evt(
             mc_samples=scores,
             n_tail_exceedances=int(exceedances.size),
             tail_extrapolated=False,
+            model_based=False,
+            requested_tail_fraction=requested,
+            actual_tail_fraction=None,
+            tail_fallback_used=fallback_used,
         )
     try:
         c, _, sigma = stats.genpareto.fit(exceedances, floc=0.0)
@@ -379,7 +411,16 @@ def _estimate_evt(
         },
         mc_samples=mc,
         n_tail_exceedances=int(exceedances.size),
-        tail_extrapolated=True,
+        # The target quantile lies inside the modeled tail only when it is
+        # beyond the tail boundary, i.e. target_pfa < the actual tail
+        # fraction. A body quantile (target_pfa >= tail fraction) is determined
+        # by the empirical body of the hybrid MC — no extrapolation happened,
+        # even though the GPD model was fitted and used.
+        tail_extrapolated=bool(pfa < p_tail),
+        model_based=True,
+        requested_tail_fraction=requested,
+        actual_tail_fraction=float(p_tail),
+        tail_fallback_used=fallback_used,
     )
 
 

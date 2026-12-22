@@ -136,10 +136,55 @@ class TestEVTMonteCarlo:
         assert result.tail_params == {}
         assert result.threshold == pytest.approx(float(np.quantile(scores, 0.95)))
 
+    def test_tail_fallback_recorded_not_silent(self):
+        # requested 5% tail on n=100 -> 5 exceedances -> 0.80-quantile
+        # fallback engages; the wider tail is RECORDED, never silent
+        scores = logit_normal_scores(n=100, seed=7)
+        result = estimate_threshold(scores, 0.05, tail_fraction=0.05)
+        assert result.tail_fallback_used is True
+        assert result.requested_tail_fraction == pytest.approx(0.05)
+        assert result.actual_tail_fraction == pytest.approx(0.20, abs=0.01)
+        assert result.model_based is True
+        assert result.tail_extrapolated is True  # 0.05 < 0.20
+
+    def test_no_fallback_when_requested_tail_is_thick_enough(self):
+        scores = logit_normal_scores(n=4000, seed=7)
+        result = estimate_threshold(scores, 0.05, tail_fraction=0.15)
+        assert result.tail_fallback_used is False
+        assert result.requested_tail_fraction == pytest.approx(0.15)
+        assert result.actual_tail_fraction == pytest.approx(0.15, abs=0.005)
+
+    def test_body_quantile_is_not_extrapolated(self):
+        # target_pfa=0.20 with a 10% tail: the quantile lies in the
+        # empirical body — the GPD was fitted but did not determine gamma
+        scores = logit_normal_scores(seed=9)
+        result = estimate_threshold(scores, 0.20, tail_fraction=0.10)
+        assert result.model_based is True
+        assert result.tail_extrapolated is False
+        assert result.tail_fallback_used is False
+
+    def test_beta_separates_model_from_extrapolation(self):
+        scores = beta_scores()
+        result = estimate_threshold(scores, 0.05, method="beta_montecarlo")
+        assert result.model_based is True
+        # quantile well inside the observed sample -> not extrapolated
+        assert result.tail_extrapolated == (result.threshold > float(scores.max()))
+        assert result.tail_extrapolated is False
+
+    def test_empirical_is_not_model_based(self):
+        result = estimate_threshold(beta_scores(), 0.05, method="empirical")
+        assert result.model_based is False
+        assert result.tail_extrapolated is False
+        assert result.requested_tail_fraction is None
+        assert result.actual_tail_fraction is None
+        assert result.tail_fallback_used is False
+
     def test_normal_tail_records_extrapolation(self):
         result = estimate_threshold(logit_normal_scores(), 0.05)
         assert result.tail_extrapolated is True
         assert result.n_tail_exceedances >= 10
+        assert result.model_based is True
+        assert result.tail_fallback_used is False
 
     def test_simulated_pfa_is_deprecated_alias(self):
         result = estimate_threshold(beta_scores(), 0.05, method="empirical")
