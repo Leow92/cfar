@@ -28,6 +28,9 @@ and dataset files are optional layers:
 
 Compare candidates under the same budget:
      compare_scorers(...) / compare_scorers_on_dataset(...)
+Validate on held-out data (refuses overlap with the calibration split):
+     validate_pfa(manifest, heldout_h0) / validate_from_texts(...)
+     / validate_from_dataset(...)
 Monitor live benign traffic against the calibrated fingerprint:
      DriftMonitor.from_manifest("m.json").check(route, live_scores)
 

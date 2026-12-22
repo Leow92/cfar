@@ -7,7 +7,7 @@ import html
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -439,6 +439,8 @@ class MultiRouteCalibrator:
         *,
         prompts: Mapping[str, str] | None = None,
         scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
+        h0_case_hashes: Mapping[str, Sequence[str]] | None = None,
+        h1_case_hashes: Mapping[str, Sequence[str]] | None = None,
     ) -> CalibrationEvidence:
         """Calibrate every route and return auditable :class:`CalibrationEvidence`.
 
@@ -456,6 +458,14 @@ class MultiRouteCalibrator:
                 :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
                 When a prompt is recorded, its SHA-256 is added to the
                 identity automatically.
+            h0_case_hashes, h1_case_hashes: optional mappings of route name
+                to the sorted full SHA-256 hashes of that route's
+                calibration cases (computed by the text/dataset entry
+                points). Recorded in the manifest so
+                :mod:`cfar.validation` can refuse held-out data that
+                overlaps the calibration split. Hashes detect exact-case
+                overlap only — not near-duplicates — and are not
+                anonymization.
 
         Returns:
             :class:`CalibrationEvidence` with thresholds, advisories, manifest,
@@ -514,6 +524,26 @@ class MultiRouteCalibrator:
                             f"scorer_identity for route {route!r} key {key!r} "
                             "must be a non-empty string"
                         )
+        for label, case_hashes in (("h0", h0_case_hashes), ("h1", h1_case_hashes)):
+            if case_hashes is None:
+                continue
+            if not isinstance(case_hashes, Mapping):
+                raise ValidationError(
+                    f"{label}_case_hashes must be a mapping of route name to "
+                    "sorted case hashes"
+                )
+            unknown = sorted(set(case_hashes) - set(h0_scores))
+            if unknown:
+                raise ValidationError(
+                    f"{label}_case_hashes contains routes absent from h0_scores: "
+                    f"{unknown}"
+                )
+            for route, hashes in case_hashes.items():
+                if not isinstance(hashes, Sequence) or isinstance(hashes, (str, bytes)):
+                    raise ValidationError(
+                        f"{label}_case_hashes for route {route!r} must be a "
+                        "sequence of case hashes"
+                    )
         route_pfas = self._resolve_route_pfas(h0_scores)
         artifacts: dict[str, RouteArtifact] = {}
         advisories: dict[str, list[str]] = {}
@@ -579,6 +609,14 @@ class MultiRouteCalibrator:
                 tail_fallback_used=result.tail_fallback_used,
                 scorer=identity,
                 h0_sample=[float(v) for v in h0_arr],
+                h0_case_hashes=(
+                    None if h0_case_hashes is None
+                    else [str(v) for v in h0_case_hashes.get(route, ())]
+                ),
+                h1_case_hashes=(
+                    None if h1_case_hashes is None or route not in h1_case_hashes
+                    else [str(v) for v in h1_case_hashes[route]]
+                ),
             )
             h0_arrays[route] = h0_arr
             h1_arrays[route] = h1_arr

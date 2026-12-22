@@ -52,11 +52,12 @@ split across routes). Everything else is an optional layer:
   over the manifest's thresholds, `DriftMonitor.check()` over its stored
   H0 baseline.
 
-Naming rule: `calibrate_*` / `compare_*` are the two verbs; the bare form
-takes the family's primitive input (score arrays for `calibrate`, shared
-texts for `compare` — fair ranking requires cfar to run every candidate
-over the same data), and `_from_texts` / `_on_dataset` mark the
-convenience layers that hand cfar rawer material.
+Naming rule: `calibrate_*` / `compare_*` / `validate_*` are the three
+verbs; the bare form takes the family's primitive input (score arrays for
+`calibrate`, shared texts for `compare` — fair ranking requires cfar to
+run every candidate over the same data — and a manifest plus fresh data
+for `validate`), and `_from_texts` / `_on_dataset` mark the convenience
+layers that hand cfar rawer material.
 
 `examples/bank_three_levels.py` runs the same bank-assistant task at all
 three levels and verifies they converge to identical gammas.
@@ -205,6 +206,9 @@ gitignored `examples/data/`, like all demo data.
 | A JSON manifest + self-contained HTML audit report (threshold, CI, prompt hash, tail-extrapolation flag) | `evidence.save_manifest()`, `evidence.export_report()` |
 | Deployment verification: the scorer identity you are about to ship diffed against what was calibrated | `calibrate(..., scorer_identity=)`, `manifest.verify_identity(expected)` |
 | A microsecond runtime gate over the calibrated thresholds, with a structured report and a strict fail-open guard | `RuntimeGate.evaluate()`, `RuntimeGate.evaluate_detailed()`, `evaluate(..., strict=True)` |
+| Independent held-out PFA validation with exact Clopper-Pearson limits and verdicts (`over_budget` / `conservative` / `inconclusive`) | `validate_pfa`, `validate_from_texts`, `validate_from_dataset` |
+| Split protection: refusal on any overlap between calibration and held-out data (multiset case hashes; order-invariant sample match at the scores level) | built into `cfar.validation` (`allow_overlap=True` stamps the report contaminated) |
+| Scorer binding: the validation report is bound to the exact calibration (manifest canonical SHA-256) and verifies recorded identity + prompt hash when supplied | `ValidationReport.manifest_sha256`, `identity_checked` |
 | Drift detection of live benign traffic against the stored H0 baseline | `DriftMonitor.check()` |
 
 ## How it works
@@ -219,9 +223,13 @@ Five steps, each a small API:
    prompt must change or only the threshold.
 3. **Calibrate** — one call turns the benign/signal samples into γ, CI,
    PFA, advisories, and a manifest (with the prompt recorded).
-4. **Gate** — `RuntimeGate.evaluate()` returns every triggered route,
+4. **Validate** — `validate_pfa` / `validate_from_texts` /
+   `validate_from_dataset` check the thresholds on a fresh held-out H0
+   sample (exact Clopper-Pearson verdicts; refuses overlap with the
+   calibration split).
+5. **Gate** — `RuntimeGate.evaluate()` returns every triggered route,
    ranked; lookup is a pre-cached dict access.
-5. **Monitor** — `DriftMonitor.check()` compares live benign traffic to
+6. **Monitor** — `DriftMonitor.check()` compares live benign traffic to
    the stored H0 baseline; flagged drift means recalibrate.
 
 ```
@@ -240,6 +248,11 @@ OFFLINE CALIBRATION
                evt_montecarlo (default) ──┘   reference PFA, KS goodness-of-fit
       ▼
   CalibrationManifest (JSON) ──▶ audit report: self-contained HTML + inline SVG
+      │
+      ▼
+  validation: validate_pfa · validate_from_texts · validate_from_dataset
+      (fresh held-out H0 ─▶ realized PFA, exact CP 95% limits, verdict;
+       refuses overlap with the calibration split)
 
 RUNTIME
   live scores ─────▶ RuntimeGate.evaluate() ──▶ triggered routes (score > γ, ranked, margin-filtered)
@@ -400,6 +413,54 @@ Three honest caveats:
   None`, `baseline_kind == "fingerprint"`) — a fingerprint is a set of
   ordered quantiles, not an i.i.d. sample, so the KS null does not hold.
   Recalibrate to get a genuine two-sample baseline.
+
+## Held-out validation
+
+The reference PFA reported at calibration time is near the target *by
+construction* — it is a machinery check, not evidence about fresh traffic.
+`cfar.validation` closes that gap: it evaluates the calibrated thresholds
+on a fresh, independent H0 sample and reports the realized false-alarm
+rate with exact Clopper-Pearson 95% limits.
+
+```python
+from cfar import CalibrationManifest, validate_from_dataset
+
+manifest = CalibrationManifest.load("manifest.json")
+report = validate_from_dataset(
+    manifest, score_fn, "heldout.json",
+    route="bills", signal_label="bill",
+    prompt=desc,                       # verified against the recorded hash
+    scorer_identity={"model": "m1"},   # verified where recorded
+)
+print(report.summary())
+report.save("validation.json")         # bound to the manifest via its SHA-256
+```
+
+Verdicts per route, from the exact limits: `over_budget` (lower limit
+above target), `conservative` (upper limit below), `inconclusive`
+(target inside the limits — non-rejection is not proof of calibration).
+There is deliberately **no global "validated" verdict**: per-route checks
+are per-check, and validating many routes inflates the family-wise flag
+rate.
+
+**Split protection is built in.** The manifest records a full SHA-256 hash
+per calibration case; validation refuses any overlap with the calibration
+split (multiset intersection — duplicates count). `allow_overlap=True`
+overrides the refusal and stamps the report `contaminated=True` (verdicts
+descriptive only). When overlap cannot be checked (legacy manifests,
+raw-score calibration) the report says `contaminated=None` — never
+`False`. Hashes detect exact-case overlap only, not near-duplicates, and
+a hash is not anonymization.
+
+**What to expect, with numbers** (`examples/heldout_validation_study.py`,
+R=100 reps/cell, oracle-controlled): at `n_cal >= 1000` the realized
+held-out PFA concentrates on the target (median 0.05, 90% of reps within
+[0.025, 0.075]). At `n_cal = 30` it swings across [0.015, 0.185] and a
+quarter to half of calibrations land `over_budget` — small calibration
+samples are not reliably calibrated, no matter what the reference PFA
+says. Saturated scores (point masses at the bounds) break the fitted
+methods outright: realized PFA 0.10 (100% `over_budget`) or a vacuous
+0.0 depending on method. The study prints every cell, favorable or not.
 
 ## Why not hand-tuned thresholds
 

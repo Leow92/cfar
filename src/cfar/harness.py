@@ -23,6 +23,7 @@ partitions H0 (benign) / H1 (signal) by label itself.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -140,6 +141,17 @@ def _validate_texts(
     return h0, h1
 
 
+def _case_hashes(texts: Sequence[str]) -> list[str]:
+    """Sorted full SHA-256 hash per case — the split-protection fingerprint.
+
+    Detects exact-case overlap only, not near-duplicates, and a hash is not
+    anonymization (it identifies its input to anyone who has the input).
+    """
+    return sorted(
+        hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts
+    )
+
+
 def _score_datasets(
     scorers: dict[str, ScoreFn],
     h0: dict[str, list[str]],
@@ -222,6 +234,8 @@ def _calibrate_texts(
     random_state: int | np.random.Generator | None,
     prompts: Mapping[str, str] | None = None,
     scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
+    h0_case_hashes: Mapping[str, Sequence[str]] | None = None,
+    h1_case_hashes: Mapping[str, Sequence[str]] | None = None,
 ) -> CalibrationEvidence:
     """Score the text datasets with the given scorers and calibrate."""
     h0_scores, h1_scores = _score_datasets(route_fns, h0, h1, name=name)
@@ -232,6 +246,7 @@ def _calibrate_texts(
     return calibrator.calibrate(
         h0_scores, h1_scores=h1_scores, prompts=prompts,
         scorer_identity=scorer_identity,
+        h0_case_hashes=h0_case_hashes, h1_case_hashes=h1_case_hashes,
     )
 
 
@@ -288,6 +303,11 @@ def calibrate_from_texts(
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=prompts,
         scorer_identity=scorer_identity,
+        h0_case_hashes={route: _case_hashes(texts) for route, texts in h0.items()},
+        h1_case_hashes=(
+            None if h1 is None
+            else {route: _case_hashes(texts) for route, texts in h1.items()}
+        ),
     )
 
 
@@ -353,6 +373,8 @@ def calibrate_from_dataset(
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=None if prompt is None else {route: prompt},
         scorer_identity=None if scorer_identity is None else {route: dict(scorer_identity)},
+        h0_case_hashes={route: _case_hashes(h0_cases)},
+        h1_case_hashes=None if h1 is None else {route: _case_hashes(h1_cases)},
     )
 
 
@@ -491,6 +513,8 @@ def _rank_candidates(
     random_state: int | np.random.Generator | None,
     candidate_prompts: Mapping[str, Mapping[str, str]] | None = None,
     candidate_identity: Mapping[str, Mapping[str, Mapping[str, str]]] | None = None,
+    h0_case_hashes: Mapping[str, Sequence[str]] | None = None,
+    h1_case_hashes: Mapping[str, Sequence[str]] | None = None,
 ) -> "ScorerComparison":
     """Calibrate every candidate on the same texts and rank them best-first.
 
@@ -512,6 +536,8 @@ def _rank_candidates(
                     None if candidate_identity is None
                     else candidate_identity.get(name)
                 ),
+                h0_case_hashes=h0_case_hashes,
+                h1_case_hashes=h1_case_hashes,
             )
             successes = 0.0
             n_h1 = 0
@@ -705,6 +731,8 @@ def compare_scorers(
         tail_fraction=tail_fraction, random_state=random_state,
         candidate_prompts=candidate_prompts,
         candidate_identity=candidate_identity,
+        h0_case_hashes={route: _case_hashes(texts) for route, texts in h0.items()},
+        h1_case_hashes={route: _case_hashes(texts) for route, texts in h1.items()},
     )
 
 
@@ -837,4 +865,6 @@ def compare_scorers_on_dataset(
         tail_fraction=tail_fraction, random_state=random_state,
         candidate_prompts=candidate_prompts,
         candidate_identity=candidate_identity,
+        h0_case_hashes={route: _case_hashes(h0_cases)},
+        h1_case_hashes={route: _case_hashes(h1_cases)},
     )

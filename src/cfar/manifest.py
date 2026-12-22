@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -65,6 +66,15 @@ class RouteArtifact:
     h0_sample: list[float] | None = field(default=None, repr=False)
     """Raw baseline H0 score sample — the drift monitor's genuine two-sample
     reference. Legacy manifests store only the 101-point fingerprint."""
+    h0_case_hashes: list[str] | None = field(default=None, repr=False)
+    """Sorted full SHA-256 hashes of the H0 calibration cases (texts level
+    and above). Powers split protection: :mod:`cfar.validation` refuses to
+    validate on data that overlaps these. Detects exact-case overlap only —
+    not near-duplicates — and a hash is not anonymization. None when the
+    calibration never saw texts (raw-score level) or in legacy manifests."""
+    h1_case_hashes: list[str] | None = field(default=None, repr=False)
+    """Sorted full SHA-256 hashes of the H1 (signal) calibration cases, when
+    H1 texts were given. Same semantics as :attr:`h0_case_hashes`."""
 
     @property
     def simulated_pfa(self) -> float:
@@ -91,6 +101,17 @@ class CalibrationManifest:
             "system_pfa_budget": self.system_pfa_budget,
             "routes": {name: asdict(artifact) for name, artifact in self.routes.items()},
         }
+
+    def canonical_sha256(self) -> str:
+        """SHA-256 of the canonical JSON of this manifest.
+
+        Hashes the canonical serialization (``sort_keys=True``), not any
+        file bytes, so the digest is stable across save/load round-trips
+        and file formatting. :mod:`cfar.validation` binds every validation
+        report to the exact calibration via this digest.
+        """
+        canonical = json.dumps(self.to_dict(), sort_keys=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "CalibrationManifest":
@@ -162,6 +183,16 @@ class CalibrationManifest:
                         None
                         if item.get("h0_sample") is None
                         else [float(v) for v in item["h0_sample"]]
+                    ),
+                    h0_case_hashes=(
+                        None
+                        if item.get("h0_case_hashes") is None
+                        else [str(v) for v in item["h0_case_hashes"]]
+                    ),
+                    h1_case_hashes=(
+                        None
+                        if item.get("h1_case_hashes") is None
+                        else [str(v) for v in item["h1_case_hashes"]]
                     ),
                 )
                 for name, item in data["routes"].items()
