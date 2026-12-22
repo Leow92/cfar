@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-16** · Package version: **0.3.0** · Overall status: **complete, all tests green, validated on real models, published on PyPI**
+> Last updated: **2026-12-16** · Package version: **0.3.1** · Overall status: **complete, all tests green, validated on real models, published on PyPI**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,7 +10,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.3.0 |
+| Version | 0.3.1 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
 | Test suite | **125 / 125 passing** (`pytest -v`, 4.5 s) |
@@ -141,6 +141,9 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 ---
 
 ## Changelog
+
+### 0.3.1 — 2026-12-16
+- README: the License section's link is now absolute (`github.com/Leow92/cfar/blob/main/LICENSE`) — the relative link rendered broken on PyPI, where the README stands alone. Doc-fix release; no code changes.
 
 ### 0.3.0 — 2026-12-16
 - Prompt audit-trail symmetry: `compare_scorers` (texts level) now accepts `prompts=` like every other entry point — a string is recorded on every route the candidate calibrates; a mapping of route to prompt supports multi-route candidates (e.g. per-tool routing prompts). Unknown candidates/routes and empty prompts are rejected with the same error style as the dataset variant. +6 tests (125 total).
