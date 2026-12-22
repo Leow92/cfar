@@ -15,7 +15,7 @@ alarm.
 ## Installation
 
 ```bash
-pip install cfar        # from PyPI (once published)
+pip install cfar        # from PyPI
 pip install -e .        # from a source checkout
 ```
 

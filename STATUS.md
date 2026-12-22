@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-16** · Package version: **0.2.0** (unreleased changes since — see [Changelog](#changelog)) · Overall status: **complete, all tests green, validated on real models**
+> Last updated: **2026-12-16** · Package version: **0.3.0** · Overall status: **complete, all tests green, validated on real models, published on PyPI**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,7 +10,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.2.0 |
+| Version | 0.3.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
 | Test suite | **125 / 125 passing** (`pytest -v`, 4.5 s) |
@@ -129,7 +129,7 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 
 ## Known limitations & backlog
 
-- [ ] Not yet published to PyPI (`pip install cfar` in README is aspirational)
+- [x] Published on PyPI (`pip install cfar`)
 - [x] Initial commit created (v0.1.0: package + tests + examples)
 - [ ] `beta_montecarlo` bootstrap CI uses the empirical quantile bootstrap (no per-resample Beta refit) — documented trade-off for speed
 - [ ] EVT bootstrap CI uses a semi-analytic mixture quantile (PWM refit) rather than a full MC per resample — documented trade-off for speed
@@ -142,7 +142,7 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 
 ## Changelog
 
-### Unreleased (post-0.2.0)
+### 0.3.0 — 2026-12-16
 - Prompt audit-trail symmetry: `compare_scorers` (texts level) now accepts `prompts=` like every other entry point — a string is recorded on every route the candidate calibrates; a mapping of route to prompt supports multi-route candidates (e.g. per-tool routing prompts). Unknown candidates/routes and empty prompts are rejected with the same error style as the dataset variant. +6 tests (125 total).
 - Comparison robustness (`harness.py`): a candidate that cannot be calibrated (constant scores, degenerate tail, ...) is recorded as a `ScorerFailure` in `ScorerComparison.failures` and listed in the summary table under "Failed candidates" instead of aborting the whole comparison. Structural errors (route mismatch, malformed datasets) still fail fast — the split is: programming errors raise, empirical findings are reported. +3 tests (119 total).
 - `python -m cfar` (`__main__.py`): `--help` prints the usage map (three entry levels, comparison + drift entry points); `--version` prints the version. Terminal discoverability for humans and AI agents.
