@@ -524,26 +524,69 @@ class MultiRouteCalibrator:
                             f"scorer_identity for route {route!r} key {key!r} "
                             "must be a non-empty string"
                         )
-        for label, case_hashes in (("h0", h0_case_hashes), ("h1", h1_case_hashes)):
+        def _ingest_case_hashes(
+            case_hashes: object, scores: Mapping[str, ArrayLike], label: str
+        ) -> dict[str, list[str]]:
             if case_hashes is None:
-                continue
+                return {}
             if not isinstance(case_hashes, Mapping):
                 raise ValidationError(
                     f"{label}_case_hashes must be a mapping of route name to "
-                    "sorted case hashes"
+                    "case hashes"
                 )
-            unknown = sorted(set(case_hashes) - set(h0_scores))
+            missing = sorted(set(scores) - set(case_hashes))
+            if missing:
+                raise ValidationError(
+                    f"{label}_case_hashes must cover every calibrated route; "
+                    f"missing: {missing} — partial hash coverage would make "
+                    "split protection falsely clean"
+                )
+            unknown = sorted(set(case_hashes) - set(scores))
             if unknown:
                 raise ValidationError(
-                    f"{label}_case_hashes contains routes absent from h0_scores: "
-                    f"{unknown}"
+                    f"{label}_case_hashes contains routes absent from "
+                    f"{label}_scores: {unknown}"
                 )
+            ingested: dict[str, list[str]] = {}
             for route, hashes in case_hashes.items():
                 if not isinstance(hashes, Sequence) or isinstance(hashes, (str, bytes)):
                     raise ValidationError(
                         f"{label}_case_hashes for route {route!r} must be a "
                         "sequence of case hashes"
                     )
+                for value in hashes:
+                    if (
+                        not isinstance(value, str)
+                        or len(value) != 64
+                        or any(c not in "0123456789abcdef" for c in value)
+                    ):
+                        raise ValidationError(
+                            f"{label}_case_hashes for route {route!r} contains a "
+                            "malformed hash — every case hash must be a full "
+                            "64-character lowercase-hex SHA-256"
+                        )
+                expected = len(np.asarray(scores[route], dtype=np.float64))
+                if len(hashes) != expected:
+                    raise ValidationError(
+                        f"{label}_case_hashes for route {route!r} has "
+                        f"{len(hashes)} hashes but the calibration sample has "
+                        f"{expected} scores — hash-count/sample-count "
+                        "consistency is required (a truncated hash list "
+                        "would make split protection falsely clean)"
+                    )
+                ingested[route] = sorted(hashes)
+            return ingested
+
+        if h1_case_hashes is not None and h1_scores is None:
+            raise ValidationError(
+                "h1_case_hashes requires h1_scores — hashes without a sample "
+                "are inconsistent"
+            )
+        h0_hashes_in = _ingest_case_hashes(h0_case_hashes, h0_scores, "h0")
+        h1_hashes_in = (
+            {} if h1_scores is None
+            else _ingest_case_hashes(h1_case_hashes, h1_scores, "h1")
+        )
         route_pfas = self._resolve_route_pfas(h0_scores)
         artifacts: dict[str, RouteArtifact] = {}
         advisories: dict[str, list[str]] = {}
@@ -609,13 +652,15 @@ class MultiRouteCalibrator:
                 tail_fallback_used=result.tail_fallback_used,
                 scorer=identity,
                 h0_sample=[float(v) for v in h0_arr],
+                h1_sample=None if h1_arr is None else [float(v) for v in h1_arr],
+                n_h1_samples=0 if h1_arr is None else int(h1_arr.size),
                 h0_case_hashes=(
-                    None if h0_case_hashes is None
-                    else [str(v) for v in h0_case_hashes.get(route, ())]
+                    None if not h0_hashes_in
+                    else list(h0_hashes_in.get(route, ()))
                 ),
                 h1_case_hashes=(
-                    None if h1_case_hashes is None or route not in h1_case_hashes
-                    else [str(v) for v in h1_case_hashes[route]]
+                    None if not h1_hashes_in or route not in h1_hashes_in
+                    else list(h1_hashes_in[route])
                 ),
             )
             h0_arrays[route] = h0_arr

@@ -118,7 +118,7 @@ class TestMultiRouteCalibrator:
         loaded = CalibrationManifest.load(path)
         assert loaded == evidence.manifest
         raw = json.loads(path.read_text())
-        assert raw["cfar_version"] == "0.5.0"
+        assert raw["cfar_version"] == "0.5.1"
         assert raw["system_pfa_budget"] is None
         assert len(raw["routes"]["intent_router"]["h0_quantiles"]) == 101
 
