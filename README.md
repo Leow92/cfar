@@ -301,10 +301,13 @@ With `M` routes and a joint budget `system_pfa = α`, each route receives
 ```
 
 so the probability that *any* route raises a false alarm stays ≤ α. The
-Šidák split assumes false alarms are independent across routes; positively
-correlated scorers (same query, similar embedders) make the budget
-conservative — the true family-wise rate stays at or under budget — while
-strong negative correlation is not covered.
+Šidák split assumes the per-route false-alarm **events** are independent.
+What matters is the dependence of those tail events, not the marginal
+correlation of the scores: positively *co-monotone* scores usually (but
+not always) imply positively dependent alarm events, which makes the
+budget conservative — but score correlation alone does not establish
+that, so treat the budget as approximate whenever routes share a scorer,
+and validate the joint rate on paired queries (planned work).
 
 ## Multi-tool queries
 
@@ -317,8 +320,7 @@ and the calculator. `RuntimeGate.evaluate()` handles this by design:
 - **The budget already covers it** — Šidák prices the event "a benign query
   triggers *any* route" per query, not per firing, so traffic that
   legitimately calls several tools never breaks the system PFA budget
-  (under the independence assumption above — correlated scorers make it
-  conservative).
+  (under the independence assumption above — see the caveat there).
 - **`min_margin` is the eagerness dial** — runner-ups more than `min_margin`
   below the leader are dropped. Genuinely blended queries score close on
   both heads and survive; a faint secondary echo is suppressed.
@@ -444,13 +446,21 @@ are per-check, and validating many routes inflates the family-wise flag
 rate.
 
 **Split protection is built in.** The manifest records a full SHA-256 hash
-per calibration case; validation refuses any overlap with the calibration
-split (multiset intersection — duplicates count). `allow_overlap=True`
-overrides the refusal and stamps the report `contaminated=True` (verdicts
-descriptive only). When overlap cannot be checked (legacy manifests,
-raw-score calibration) the report says `contaminated=None` — never
-`False`. Hashes detect exact-case overlap only, not near-duplicates, and
-a hash is not anonymization.
+per calibration case; validation intersects the **manifest-wide union**
+of recorded hashes (H0 and H1, all routes) with every held-out case — so
+cross-route and cross-partition leakage both refuse, duplicates count,
+and hash-count/sample-count consistency is enforced (a truncated hash
+list is a manifest-integrity error). `allow_overlap=True` overrides the
+refusal and stamps the report `contaminated=True` (verdicts descriptive
+only). Precedence is `True > None > False`: `None` means no overlap was
+found but coverage is incomplete (legacy manifests, raw-score
+calibration); `False` requires complete coverage. At the raw-score level
+only exact overlap is detectable (order-invariant identical-sample match
+against the stored H0/H1 samples) — non-identical arrays do not prove
+zero overlap under ties, so raw-score validation reports
+`contaminated=None` unless an exact overlap is acknowledged. Hashes
+detect exact-case overlap only, not near-duplicates, and a hash is not
+anonymization.
 
 **What to expect, with numbers** (`examples/heldout_validation_study.py`,
 R=100 reps/cell, oracle-controlled): at `n_cal >= 1000` the realized

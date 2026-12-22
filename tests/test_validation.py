@@ -82,7 +82,8 @@ class TestValidatePfa:
         assert route.binomial_pvalue == pytest.approx(
             stats.binomtest(route.n_exceedances, 2000, 0.05).pvalue
         )
-        assert report.contaminated is False
+        # raw scores can never PROVE zero overlap (ties) -> None, not False
+        assert report.contaminated is None
         assert report.identity_checked is False
 
     def test_shifted_up_sample_over_budget(self):
@@ -128,8 +129,9 @@ class TestValidatePfa:
         stored = np.asarray(manifest.routes[ROUTE].h0_sample)
         mixed = np.concatenate([stored[:500], h0(seed=77, n=500)])
         report = validate_pfa(manifest, {ROUTE: mixed})
-        # not identical -> proceeds; shared values are descriptive only
-        assert report.contaminated is False
+        # not identical -> proceeds; shared values are descriptive only,
+        # and contamination stays None (non-identical proves nothing)
+        assert report.contaminated is None
         assert report.routes[ROUTE].identical_sample is False
         assert report.routes[ROUTE].shared_score_values == 500
 
@@ -142,7 +144,7 @@ class TestValidatePfa:
         assert report.contaminated is None
         assert report.routes[ROUTE].identical_sample is None
         assert report.routes[ROUTE].shared_score_values is None
-        assert "NOT CHECKED" in report.summary()
+        assert "NOT ESTABLISHED" in report.summary()
 
     def test_missing_calibrated_route_rejected(self):
         manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
@@ -337,7 +339,9 @@ class TestSplitProtectionDataset:
             route=ROUTE, signal_label="bill",
         )
         assert report.contaminated is None
-        assert report.routes[ROUTE].overlap_count is None
+        # zero matches in an empty recorded union; incompleteness is carried
+        # by the report-level contaminated=None, not by the per-route count
+        assert report.routes[ROUTE].overlap_count == 0
 
 
 class TestIdentityBinding:
@@ -409,3 +413,248 @@ class TestIdentityBinding:
             scorer_identity={"model": "m1"},
         )
         assert report.identity_checked is False
+
+
+class TestSplitProtectionUnion:
+    """0.5.1 regression: manifest-wide union, cross-partition, cross-route."""
+
+    def _texts_manifest(self, with_h1=True):
+        h1 = {ROUTE: bills()} if with_h1 else None
+        return calibrate_from_texts(
+            {ROUTE: make_scorer(0.0, 3.5)}, {ROUTE: benign()},
+            h1_texts=h1, target_pfa=0.05,
+        ).manifest
+
+    def test_cross_partition_h0_to_h1_refused(self):
+        # a calibration H0 case relabeled as held-out signal is leakage
+        manifest = self._texts_manifest()
+        with pytest.raises(ValidationError, match="manifest-wide"):
+            validate_from_texts(
+                manifest, {ROUTE: make_scorer(0.0, 3.5)},
+                {ROUTE: benign(offset=10_000)},
+                h1_texts={ROUTE: bills(offset=10_000) + [benign()[0]]},
+            )
+
+    def test_cross_route_leak_refused(self):
+        # a route A calibration case in route B's held-out data is leakage
+        manifest = calibrate_from_texts(
+            {"a": make_scorer(0.0, 3.5), "b": make_scorer(0.0, 3.5)},
+            {"a": benign(), "b": [f"other text {i}" for i in range(300)]},
+            h1_texts={"a": bills(), "b": [f"other bill {i}" for i in range(150)]},
+            target_pfa=0.05,
+        ).manifest
+        with pytest.raises(ValidationError, match="manifest-wide"):
+            validate_from_texts(
+                manifest,
+                {"a": make_scorer(0.0, 3.5), "b": make_scorer(0.0, 3.5)},
+                {"a": benign(offset=10_000),
+                 "b": [f"other text {i}" for i in range(300)] + [benign()[0]]},
+            )
+
+    def test_h1_heldout_vs_calibration_h0_caught(self):
+        # calibrated WITHOUT H1; held-out "signal" = calibration H0 cases
+        manifest = self._texts_manifest(with_h1=False)
+        with pytest.raises(ValidationError, match="50 held-out case"):
+            validate_from_texts(
+                manifest, {ROUTE: make_scorer(0.0, 3.5)},
+                {ROUTE: benign(offset=10_000)},
+                h1_texts={ROUTE: benign()[:50]},
+            )
+
+    def test_precedence_none_when_coverage_incomplete(self):
+        # one route with hashes, one legacy -> coverage incomplete -> None
+        manifest = self._texts_manifest()
+        raw = manifest.to_dict()
+        raw["routes"][ROUTE]["h0_case_hashes"] = None
+        raw["routes"][ROUTE]["h1_case_hashes"] = None
+        legacy = CalibrationManifest.from_dict(raw)
+        report = validate_from_texts(
+            legacy, {ROUTE: make_scorer(0.0, 3.5)},
+            {ROUTE: benign(offset=10_000)},
+        )
+        assert report.contaminated is None
+
+    def test_false_only_with_complete_coverage(self):
+        manifest = self._texts_manifest()
+        report = validate_from_texts(
+            manifest, {ROUTE: make_scorer(0.0, 3.5)},
+            {ROUTE: benign(offset=10_000)},
+            h1_texts={ROUTE: bills(offset=10_000)},
+        )
+        assert report.contaminated is False
+        assert "complete hash coverage" in report.summary()
+
+    def test_dataset_cross_label_leak_refused(self):
+        records = (
+            [{"case": c, "label": "benign"} for c in benign()]
+            + [{"case": c, "label": "bill"} for c in bills()]
+        )
+        evidence = calibrate_from_dataset(
+            make_scorer(0.0, 3.5), records,
+            route=ROUTE, signal_label="bill", target_pfa=0.05,
+        )
+        leak = [{"case": benign()[5], "label": "bill"}]  # cal benign -> signal
+        fresh = (
+            [{"case": c, "label": "benign"} for c in benign(offset=10_000)]
+            + [{"case": c, "label": "bill"} for c in bills(offset=10_000)]
+        )
+        with pytest.raises(ValidationError, match="manifest-wide"):
+            validate_from_dataset(
+                evidence.manifest, make_scorer(0.0, 3.5), fresh + leak,
+                route=ROUTE, signal_label="bill",
+            )
+
+
+class TestScoresLevelSemantics:
+    """0.5.1 regression: raw scores never prove zero overlap."""
+
+    def test_scores_level_never_false(self):
+        manifest = make_manifest()
+        report = validate_pfa(manifest, {ROUTE: h0(seed=99)})
+        assert report.contaminated is None  # non-identical proves nothing
+
+    def test_h1_scores_identical_refused(self):
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {ROUTE: h0()}, h1_scores={ROUTE: h1()},
+        ).manifest
+        stored_h1 = np.asarray(manifest.routes[ROUTE].h1_sample)
+        with pytest.raises(ValidationError, match="IS the calibration sample"):
+            validate_pfa(manifest, {ROUTE: h0(seed=99)}, h1_scores={ROUTE: stored_h1})
+        report = validate_pfa(
+            manifest, {ROUTE: h0(seed=99)}, h1_scores={ROUTE: stored_h1},
+            allow_overlap=True,
+        )
+        assert report.contaminated is True
+        assert report.routes[ROUTE].h1_identical_sample is True
+
+    def test_h1_partition_unchecked_without_stored_sample(self):
+        # manifest calibrated without H1 -> the H1 partition is explicitly
+        # unchecked, never silently clean
+        manifest = make_manifest()
+        report = validate_pfa(manifest, {ROUTE: h0(seed=99)}, h1_scores={ROUTE: h1()})
+        assert report.routes[ROUTE].h1_identical_sample is None
+        assert report.contaminated is None
+
+
+class TestHashIngestion:
+    """0.5.1 regression: hash validation beyond format."""
+
+    def _scores(self):
+        return {ROUTE: h0(n=100, seed=42)}
+
+    def test_route_coverage_required(self):
+        with pytest.raises(ValidationError, match="must cover every calibrated route"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                {"a": h0(seed=1), "b": h0(seed=2)},
+                h0_case_hashes={"a": ["0" * 64] * 100},
+            )
+
+    def test_count_consistency_required(self):
+        with pytest.raises(ValidationError, match="hash-count/sample-count"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                self._scores(), h0_case_hashes={ROUTE: ["0" * 64] * 50},
+            )
+
+    def test_malformed_hash_rejected(self):
+        with pytest.raises(ValidationError, match="malformed hash"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                self._scores(), h0_case_hashes={ROUTE: ["not-a-hash"] * 100},
+            )
+
+    def test_uppercase_hash_rejected(self):
+        with pytest.raises(ValidationError, match="malformed hash"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                self._scores(), h0_case_hashes={ROUTE: ["A" * 64] * 100},
+            )
+
+    def test_unsorted_hashes_sorted_on_ingestion(self):
+        hashes = ["b" * 64, "a" * 64]
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            self._scores(), h0_case_hashes={ROUTE: hashes * 50},
+        )
+        recorded = evidence.manifest.routes[ROUTE].h0_case_hashes
+        assert recorded == sorted(hashes * 50)
+
+    def test_h1_hashes_without_h1_scores_rejected(self):
+        with pytest.raises(ValidationError, match="requires h1_scores"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                self._scores(), h1_case_hashes={ROUTE: ["a" * 64] * 50},
+            )
+
+    def test_truncated_manifest_hashes_refuse_validation(self):
+        # a tampered manifest (hash count != sample count) refuses loudly
+        manifest = self._texts_manifest_with_hashes()
+        raw = manifest.to_dict()
+        raw["routes"][ROUTE]["h0_case_hashes"] = raw["routes"][ROUTE]["h0_case_hashes"][:10]
+        tampered = CalibrationManifest.from_dict(raw)
+        with pytest.raises(ValidationError, match="inconsistent manifest"):
+            validate_from_texts(
+                tampered, {ROUTE: make_scorer(0.0, 3.5)},
+                {ROUTE: benign(offset=10_000)},
+            )
+
+    @staticmethod
+    def _texts_manifest_with_hashes():
+        return calibrate_from_texts(
+            {ROUTE: make_scorer(0.0, 3.5)}, {ROUTE: benign()},
+            h1_texts={ROUTE: bills()}, target_pfa=0.05,
+        ).manifest
+
+
+class TestIdentitySemantics:
+    """0.5.1 regression: mixed manifests, unknown routes, unverified list."""
+
+    def test_mixed_identity_unrecorded_route_listed_not_refused(self):
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(seed=1), "b": h0(seed=2)},
+            scorer_identity={"a": {"model": "m1"}},
+        ).manifest
+        report = validate_from_texts(
+            manifest,
+            {"a": make_scorer(0.0, 3.5), "b": make_scorer(0.0, 3.5)},
+            {"a": benign(offset=20_000), "b": benign(offset=30_000)},
+            scorer_identity={"a": {"model": "m1"}, "b": {"model": "m2"}},
+        )
+        assert report.identity_checked is True  # all RECORDED identity verified
+        assert report.unverified_routes == ["b"]  # nothing recorded -> unverifiable
+        assert "unverifiable by construction" in report.summary()
+
+    def test_unknown_identity_route_refused(self):
+        manifest = make_manifest()
+        with pytest.raises(ValidationError, match="absent from the manifest"):
+            validate_from_texts(
+                manifest, {ROUTE: make_scorer(0.0, 3.5)},
+                {ROUTE: benign(offset=10_000)},
+                scorer_identity={"nope": {"model": "x"}},
+            )
+
+    def test_multi_route_dataset_rejected(self):
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(seed=1), "b": h0(seed=2)}
+        ).manifest
+        records = [{"case": f"case {i}", "label": "benign"} for i in range(50)]
+        with pytest.raises(ValidationError, match="single-route entry point"):
+            validate_from_dataset(
+                manifest, make_scorer(0.0, 3.5), records,
+                route="a", signal_label="bill",
+            )
+
+
+class TestH1SampleRecording:
+    def test_manifest_records_h1_sample_and_count(self):
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {ROUTE: h0()}, h1_scores={ROUTE: h1()},
+        ).manifest
+        artifact = manifest.routes[ROUTE]
+        assert artifact.h1_sample is not None
+        assert len(artifact.h1_sample) == 500
+        assert artifact.n_h1_samples == 500
+        reloaded = CalibrationManifest.load(manifest.save("/tmp/m051.json"))
+        assert reloaded.routes[ROUTE].n_h1_samples == 500
+        assert reloaded.routes[ROUTE].h1_sample == artifact.h1_sample
+
+    def test_no_h1_leaves_fields_default(self):
+        manifest = make_manifest()
+        artifact = manifest.routes[ROUTE]
+        assert artifact.h1_sample is None
+        assert artifact.n_h1_samples == 0

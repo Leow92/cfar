@@ -168,10 +168,42 @@ def _cp(k: int, n: int) -> tuple[float, float]:
 
 
 # ---------------------------------------------------------------- controls
+def exact_oracle_rates(n_heldout: int) -> dict:
+    """EXACT false-verdict rates by binomial enumeration - no MC noise.
+
+    With the threshold at the true quantile, K ~ Binomial(n, target); the
+    verdict is a deterministic function of K, so summing the pmf over
+    verdicts gives the exact rates.
+    """
+    ks = np.arange(n_heldout + 1)
+    pmf = stats.binom.pmf(ks, n_heldout, TARGET_PFA)
+    rates = {"over_budget": 0.0, "conservative": 0.0, "inconclusive": 0.0}
+    for k, p in zip(ks, pmf):
+        if p == 0.0:
+            continue
+        lo, hi = _cp(int(k), n_heldout)
+        if lo > TARGET_PFA:
+            rates["over_budget"] += p
+        elif hi < TARGET_PFA:
+            rates["conservative"] += p
+        else:
+            rates["inconclusive"] += p
+    return rates
+
+
 def run_oracle_controls(R: int) -> None:
     print("=" * 78)
-    print(f"CONTROL 1 — ORACLE THRESHOLD (true quantile; false over_budget ~ 2.5%)  R={R}")
+    print("CONTROL 1 — ORACLE THRESHOLD (true quantile; false over_budget ~ 2.5%)")
     print("=" * 78)
+    print("1a. EXACT binomial enumeration (deterministic, no Monte Carlo noise):")
+    print(f"{'n_heldout':>10} {'over_budget':>12} {'conservative':>14} {'inconclusive':>14}")
+    for n_heldout in (200, 1000, 5000):
+        rates = exact_oracle_rates(n_heldout)
+        print(f"{n_heldout:>10} {rates['over_budget'] * 100:>11.2f}% "
+              f"{rates['conservative'] * 100:>13.2f}% "
+              f"{rates['inconclusive'] * 100:>13.2f}%")
+    print()
+    print(f"1b. Monte Carlo cross-check (R={R}, Wilson 95% CIs):")
     print(f"{'distribution':<14} {'n_heldout':>9} {'over_budget':<24} "
           f"{'conservative':<24} {'inconclusive':<24}")
     for dist_name in ("logit_normal", "beta_2_8"):
@@ -182,7 +214,8 @@ def run_oracle_controls(R: int) -> None:
                   f"{wilson_rate(counts['conservative'], R):<24} "
                   f"{wilson_rate(counts['inconclusive'], R):<24}")
     print("Nominal: over_budget ~2.5%, conservative ~2.5%, inconclusive ~95% "
-          "(exact 95% Clopper-Pearson limits).\n")
+          "(exact 95% Clopper-Pearson limits); the enumeration is the "
+          "reference, the MC run is a sanity check on the plumbing.\n")
 
 
 def run_split_controls() -> None:

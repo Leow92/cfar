@@ -15,14 +15,19 @@ Three entry levels, mirroring the calibration API:
 
 Split protection is built in. At the text/dataset levels cfar recorded a
 full SHA-256 hash per calibration case in the manifest; validation
-computes the held-out cases' hashes and **refuses on any overlap**
-(multiset intersection, so duplicates count). At the raw-score level the
-check is order-invariant identical-sample detection against the stored
-H0 sample. ``allow_overlap=True`` overrides the refusal and stamps the
-report ``contaminated=True`` — the statistical verdicts are then
-descriptive only. When overlap cannot be checked (legacy manifests,
-raw-score calibration without a stored sample) the report says
-``contaminated=None`` — never ``False``.
+intersects the **manifest-wide union** of recorded hashes (H0 and H1,
+all routes) with the union of every held-out case — cross-route and
+cross-partition leakage both count, duplicates count, and detected
+overlap always refuses. ``allow_overlap=True`` overrides the refusal and
+stamps the report ``contaminated=True`` — the statistical verdicts are
+then descriptive only. Precedence is ``True > None > False``: ``None``
+means no overlap was found but coverage is incomplete (legacy manifests,
+raw-score calibration); ``False`` requires complete hash coverage and
+zero overlap. At the raw-score level only exact overlap is detectable
+(order-invariant identical-sample match against the stored H0/H1
+samples); non-identical arrays do not prove zero overlap under ties, so
+raw-score validation reports ``contaminated=None`` unless an exact
+overlap is acknowledged.
 
 Honesty notes, by design:
 
@@ -54,6 +59,7 @@ from scipy import stats
 
 from cfar import __version__
 from cfar.exceptions import ValidationError
+from cfar.harness import _case_hashes
 from cfar.manifest import CalibrationManifest
 
 __all__ = [
@@ -117,32 +123,114 @@ def _multiset_overlap(calibration: Sequence[str], heldout: Sequence[str]) -> int
     return sum((Counter(calibration) & Counter(heldout)).values())
 
 
+def _recorded_hash_union(
+    manifest: CalibrationManifest,
+) -> tuple[Counter, bool]:
+    """Manifest-wide multiset of recorded calibration case hashes and
+    whether coverage is complete.
+
+    The union spans H0 and H1 across **all routes** — a calibration case
+    from any route and either partition contaminates any held-out
+    partition. Hash-count/sample-count consistency is enforced: a
+    truncated hash list would make split protection falsely clean, so an
+    inconsistent manifest refuses loudly as a manifest-integrity error.
+    Coverage is incomplete when any route lacks hashes for a partition
+    that was calibrated (raw-score level, legacy manifests).
+    """
+    union: Counter = Counter()
+    complete = True
+    for artifact in manifest.routes.values():
+        if artifact.h0_case_hashes is None:
+            complete = False
+        else:
+            if len(artifact.h0_case_hashes) != artifact.n_samples:
+                raise ValidationError(
+                    f"route {artifact.route!r}: h0_case_hashes has "
+                    f"{len(artifact.h0_case_hashes)} hashes but the manifest "
+                    f"records {artifact.n_samples} calibration samples — "
+                    "inconsistent manifest (truncated or tampered hash list)"
+                )
+            union.update(artifact.h0_case_hashes)
+        if artifact.h1_case_hashes is None:
+            if artifact.n_h1_samples > 0:
+                complete = False
+        else:
+            if len(artifact.h1_case_hashes) != artifact.n_h1_samples:
+                raise ValidationError(
+                    f"route {artifact.route!r}: h1_case_hashes has "
+                    f"{len(artifact.h1_case_hashes)} hashes but the manifest "
+                    f"records {artifact.n_h1_samples} H1 samples — "
+                    "inconsistent manifest (truncated or tampered hash list)"
+                )
+            union.update(artifact.h1_case_hashes)
+    return union, complete
+
+
+def _heldout_hash_union(
+    h0_cases: Mapping[str, Sequence[str]],
+    h1_cases: Mapping[str, Sequence[str]] | None,
+) -> Counter:
+    """Multiset of full SHA-256 hashes of every held-out case, H0 and H1
+    across all routes."""
+    union: Counter = Counter()
+    for texts in h0_cases.values():
+        union.update(_case_hashes(texts))
+    if h1_cases:
+        for texts in h1_cases.values():
+            union.update(_case_hashes(texts))
+    return union
+
+
+def _overlap_refusal(total_overlap: int, allow_overlap: bool) -> None:
+    if total_overlap > 0 and not allow_overlap:
+        raise ValidationError(
+            f"{total_overlap} held-out case(s) overlap the calibration "
+            "split (manifest-wide H0+H1 hash union — cross-route and "
+            "cross-partition matches count, duplicates counted) — refusing "
+            "to validate on the same data. Pass allow_overlap=True for a "
+            "contaminated, descriptive-only report."
+        )
+
+
 def _check_identity(
     manifest: CalibrationManifest,
     expected: Mapping[str, Mapping[str, str]],
-) -> bool:
+) -> tuple[bool, list[str]]:
     """Verify the recorded scorer identity where one was recorded.
 
-    Full verification requires the supplied entries to cover every
-    recorded route and key; a value mismatch refuses. Anything less and
-    the report honestly says ``identity_checked=False``.
+    Returns ``(identity_checked, unverified_routes)``. Routes in the
+    manifest with **no recorded identity** cannot be verified — they are
+    listed as unverified, not refused. Routes in ``expected`` that are
+    unknown to the manifest remain errors. ``identity_checked=True``
+    means every *recorded* identity was covered and matched; the
+    unverified list keeps that claim honest.
     """
+    unknown = sorted(set(expected) - set(manifest.routes))
+    if unknown:
+        raise ValidationError(
+            f"scorer_identity contains routes absent from the manifest: {unknown}"
+        )
     recorded = {r: a.scorer for r, a in manifest.routes.items() if a.scorer}
+    unverified = sorted(r for r, a in manifest.routes.items() if not a.scorer)
     if not recorded:
-        return False
+        return False, unverified
     for route, entries in recorded.items():
         supplied = expected.get(route, {})
         if set(entries) - set(supplied):
-            return False
+            return False, unverified
+    # strict=True would flag unverified routes as "absent from expected";
+    # key completeness for recorded routes is already guaranteed by the
+    # coverage loop above, so the partial (non-strict) comparison is exact
+    # here.
     mismatches = manifest.verify_identity(
-        {route: dict(expected[route]) for route in recorded}, strict=True
+        {route: dict(expected[route]) for route in recorded}
     )
     if mismatches:
         raise ValidationError(
             "held-out validation refuses a scorer that does not match the "
             f"calibration identity: {mismatches}"
         )
-    return True
+    return True, unverified
 
 
 @dataclass(frozen=True)
@@ -168,11 +256,19 @@ class RouteValidation:
     (CP upper limit below target), or ``inconclusive`` (target inside the
     limits — non-rejection is not proof of calibration)."""
     overlap_count: int | None = None
-    """Cases shared with the calibration split (multiset intersection);
-    None when no case hashes were recorded (raw-score level, legacy)."""
+    """Cases shared with the calibration split: this route's held-out cases
+    (H0+H1) matched against the manifest-wide union of recorded calibration
+    hashes. Zero means zero matches in what was recorded — completeness of
+    coverage is signaled by the report-level ``contaminated`` field, not
+    here. None at the raw-score level (no case hashes exist)."""
     identical_sample: bool | None = None
-    """Scores level only: the held-out sample is the calibration sample
-    (order-invariant exact match). None when no raw sample was stored."""
+    """Scores level only: the held-out H0 sample is the calibration H0
+    sample (order-invariant exact match). None when no raw sample was
+    stored."""
+    h1_identical_sample: bool | None = None
+    """Scores level only: the held-out H1 sample is the calibration H1
+    sample (order-invariant exact match). None when no H1 was supplied or
+    no calibration H1 sample was stored."""
     shared_score_values: int | None = None
     """Scores level only: held-out values also present in the calibration
     sample — descriptive, ambiguous under ties (saturated scorers share
@@ -201,7 +297,13 @@ class ValidationReport:
     (legacy manifest or raw-score calibration without a stored sample)."""
     identity_checked: bool
     """True only when the supplied scorer identity + prompt covered and
-    matched everything recorded in the manifest."""
+    matched everything **recorded** in the manifest. Routes with no
+    recorded identity cannot be verified — see :attr:`unverified_routes`;
+    True therefore does not mean every route's deployment identity was
+    verified."""
+    unverified_routes: list[str] = field(default_factory=list)
+    """Manifest routes with no recorded scorer identity — their deployment
+    identity is unverifiable by construction, listed instead of refused."""
     routes: dict[str, RouteValidation] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -239,17 +341,28 @@ class ValidationReport:
             )
         elif self.contaminated is None:
             lines.append(
-                "overlap NOT CHECKED: no case hashes / raw sample recorded "
-                "(legacy manifest or raw-score calibration)."
+                "contamination NOT ESTABLISHED: overlap could not be fully "
+                "checked (incomplete hash coverage, legacy manifest, or raw "
+                "scores where ties make partial overlap uncheckable)."
             )
         else:
-            lines.append("no overlap with the calibration split.")
+            lines.append(
+                "no overlap with the calibration split (complete hash "
+                "coverage, zero matches)."
+            )
         if self.identity_checked:
-            lines.append("scorer identity verified against the manifest.")
+            lines.append(
+                "scorer identity verified against the manifest (recorded routes)."
+            )
         else:
             lines.append(
                 "scorer identity NOT verified: supply scorer_identity=/prompt= "
                 "covering what the manifest recorded."
+            )
+        if self.unverified_routes:
+            lines.append(
+                "no identity recorded for: " + ", ".join(self.unverified_routes)
+                + " — unverifiable by construction."
             )
         lines.append(
             "Verdicts are per-route exact 95% Clopper-Pearson checks; "
@@ -266,6 +379,7 @@ class ValidationReport:
             "manifest_sha256": self.manifest_sha256,
             "contaminated": self.contaminated,
             "identity_checked": self.identity_checked,
+            "unverified_routes": list(self.unverified_routes),
             "routes": {name: asdict(artifact) for name, artifact in self.routes.items()},
         }
 
@@ -308,6 +422,10 @@ class ValidationReport:
                     None if item.get("identical_sample") is None
                     else bool(item["identical_sample"])
                 ),
+                h1_identical_sample=(
+                    None if item.get("h1_identical_sample") is None
+                    else bool(item["h1_identical_sample"])
+                ),
                 shared_score_values=(
                     None if item.get("shared_score_values") is None
                     else int(item["shared_score_values"])
@@ -335,6 +453,7 @@ class ValidationReport:
                 None if data.get("contaminated") is None else bool(data["contaminated"])
             ),
             identity_checked=bool(data["identity_checked"]),
+            unverified_routes=[str(r) for r in data.get("unverified_routes", [])],
             routes=routes,
         )
 
@@ -345,6 +464,7 @@ def _validate_routes(
     heldout_h1: Mapping[str, np.ndarray] | None,
     overlap_counts: Mapping[str, int | None],
     identical: Mapping[str, bool | None],
+    h1_identical: Mapping[str, bool | None],
     shared_values: Mapping[str, int | None],
 ) -> dict[str, RouteValidation]:
     routes: dict[str, RouteValidation] = {}
@@ -380,6 +500,7 @@ def _validate_routes(
             verdict=_verdict(cp_low, cp_high, target),
             overlap_count=overlap_counts.get(route),
             identical_sample=identical.get(route),
+            h1_identical_sample=h1_identical.get(route),
             shared_score_values=shared_values.get(route),
             h1_n=h1_n,
             h1_recall=recall,
@@ -389,17 +510,9 @@ def _validate_routes(
     return routes
 
 
-def _aggregate_contaminated(
-    routes: Mapping[str, RouteValidation],
-) -> bool | None:
-    if any(a.identical_sample or (a.overlap_count or 0) > 0 for a in routes.values()):
-        return True
-    if any(
-        a.identical_sample is None and a.overlap_count is None
-        for a in routes.values()
-    ):
-        return None
-    return False
+def _identical_multiset(a: np.ndarray, b: np.ndarray) -> bool:
+    """Order-invariant exact multiset equality of two score samples."""
+    return a.size == b.size and np.array_equal(np.sort(a), np.sort(b))
 
 
 def _require_full_coverage(
@@ -471,40 +584,61 @@ def validate_pfa(
         }
     overlap_counts: dict[str, int | None] = {}
     identical: dict[str, bool | None] = {}
+    h1_identical: dict[str, bool | None] = {}
     shared_values: dict[str, int | None] = {}
+    any_identical = False
     for route, artifact in manifest.routes.items():
         stored = artifact.h0_sample
+        live = heldout[route]
         if stored is None:
-            # Legacy manifest or raw-score calibration without a stored
-            # sample: overlap cannot be checked -> None, never False.
-            overlap_counts[route] = None
             identical[route] = None
             shared_values[route] = None
-            continue
-        stored_arr = np.asarray(stored, dtype=np.float64)
-        live = heldout[route]
-        same = live.size == stored_arr.size and np.array_equal(
-            np.sort(live), np.sort(stored_arr)
-        )
-        identical[route] = bool(same)
-        shared_values[route] = int(np.isin(live, stored_arr).sum())
+        else:
+            stored_arr = np.asarray(stored, dtype=np.float64)
+            same = _identical_multiset(live, stored_arr)
+            identical[route] = bool(same)
+            shared_values[route] = int(np.isin(live, stored_arr).sum())
+            if same:
+                any_identical = True
+        if heldout_h1 is not None and route in heldout_h1:
+            stored_h1 = artifact.h1_sample
+            if stored_h1 is None:
+                h1_identical[route] = None  # partition explicitly unchecked
+            else:
+                same_h1 = _identical_multiset(
+                    heldout_h1[route], np.asarray(stored_h1, dtype=np.float64)
+                )
+                h1_identical[route] = bool(same_h1)
+                if same_h1:
+                    any_identical = True
+        else:
+            h1_identical[route] = None
         overlap_counts[route] = None  # no case hashes at this level
-        if same and not allow_overlap:
-            raise ValidationError(
-                f"route {route!r}: the held-out sample IS the calibration "
-                "sample (order-invariant exact match) — in-sample evaluation "
-                "is not validation. Pass allow_overlap=True to proceed with "
-                "a contaminated report."
-            )
+        if identical[route] or h1_identical[route]:
+            if not allow_overlap:
+                raise ValidationError(
+                    f"route {route!r}: the held-out sample IS the calibration "
+                    "sample (order-invariant exact match) — in-sample "
+                    "evaluation is not validation. Pass allow_overlap=True "
+                    "to proceed with a contaminated report."
+                )
     routes = _validate_routes(
-        manifest, heldout, heldout_h1, overlap_counts, identical, shared_values
+        manifest, heldout, heldout_h1, overlap_counts, identical,
+        h1_identical, shared_values,
     )
+    # Raw scores can never PROVE zero overlap: ties make partial overlap
+    # uncheckable, so unless an exact overlap was acknowledged the honest
+    # verdict is None — never False.
+    contaminated: bool | None = True if any_identical else None
     return ValidationReport(
         cfar_version=__version__,
         created_at=datetime.now(timezone.utc).isoformat(),
         manifest_sha256=manifest.canonical_sha256(),
-        contaminated=_aggregate_contaminated(routes),
+        contaminated=contaminated,
         identity_checked=False,  # no scorer at the raw-score level
+        unverified_routes=sorted(
+            r for r, a in manifest.routes.items() if not a.scorer
+        ),
         routes=routes,
     )
 
@@ -521,13 +655,14 @@ def validate_from_texts(
 ) -> ValidationReport:
     """Validate on held-out texts scored by the same ``ScoreFn``.
 
-    Refuses (multiset, full SHA-256) when any held-out case was part of
-    the calibration split, unless ``allow_overlap=True`` stamps the
-    report contaminated. Verifies the recorded scorer identity and
-    prompt hash when ``scorer_identity=`` / ``prompts=`` cover them.
+    Refuses when any held-out case (H0 or H1, any route) was part of the
+    calibration split (H0 or H1, any route) — the check is a manifest-wide
+    multiset intersection of full SHA-256 case hashes, so cross-route and
+    cross-partition leakage both count. ``allow_overlap=True`` stamps the
+    report contaminated. Verifies the recorded scorer identity and prompt
+    hash when ``scorer_identity=`` / ``prompts=`` cover them.
     """
     from cfar.harness import (
-        _case_hashes,
         _resolve_scorers,
         _score_datasets,
         _validate_texts,
@@ -536,24 +671,16 @@ def validate_from_texts(
     h0, h1 = _validate_texts(heldout_h0_texts, h1_texts)
     route_fns = _resolve_scorers(scorers, h0)
     _require_full_coverage(manifest, h0)
+    recorded_union, coverage_complete = _recorded_hash_union(manifest)
+    heldout_union = _heldout_hash_union(h0, h1)
+    total_overlap = sum((recorded_union & heldout_union).values())
+    _overlap_refusal(total_overlap, allow_overlap)
     overlap_counts: dict[str, int | None] = {}
-    for route, artifact in manifest.routes.items():
-        recorded = artifact.h0_case_hashes
-        if recorded is None:
-            overlap_counts[route] = None
-            continue
-        overlap = _multiset_overlap(recorded, _case_hashes(h0[route]))
-        overlap_counts[route] = overlap
-        if h1 is not None and route in h1 and artifact.h1_case_hashes is not None:
-            overlap += _multiset_overlap(artifact.h1_case_hashes, _case_hashes(h1[route]))
-            overlap_counts[route] = overlap
-        if overlap > 0 and not allow_overlap:
-            raise ValidationError(
-                f"route {route!r}: {overlap} held-out case(s) overlap the "
-                "calibration split — refusing to validate on the same data "
-                "(exact-case hash match; duplicates counted). Pass "
-                "allow_overlap=True for a contaminated, descriptive-only report."
-            )
+    for route in manifest.routes:
+        route_union = Counter(_case_hashes(h0[route]))
+        if h1 is not None and route in h1:
+            route_union.update(_case_hashes(h1[route]))
+        overlap_counts[route] = sum((recorded_union & route_union).values())
     h0_scores, h1_scores = _score_datasets(route_fns, h0, h1, name="validator")
     expected_identity: dict[str, dict[str, str]] = {}
     if scorer_identity is not None:
@@ -572,18 +699,28 @@ def validate_from_texts(
                     "recorded calibration prompt — this validation would "
                     "evaluate a different scorer."
                 )
-    identity_checked = _check_identity(manifest, expected_identity)
+    identity_checked, unverified = _check_identity(manifest, expected_identity)
     identical = {route: None for route in manifest.routes}
+    h1_identical = {route: None for route in manifest.routes}
     shared_values = {route: None for route in manifest.routes}
     routes = _validate_routes(
-        manifest, h0_scores, h1_scores, overlap_counts, identical, shared_values
+        manifest, h0_scores, h1_scores, overlap_counts, identical,
+        h1_identical, shared_values,
     )
+    contaminated: bool | None
+    if total_overlap > 0:
+        contaminated = True
+    elif not coverage_complete:
+        contaminated = None
+    else:
+        contaminated = False
     return ValidationReport(
         cfar_version=__version__,
         created_at=datetime.now(timezone.utc).isoformat(),
         manifest_sha256=manifest.canonical_sha256(),
-        contaminated=_aggregate_contaminated(routes),
+        contaminated=contaminated,
         identity_checked=identity_checked,
+        unverified_routes=unverified,
         routes=routes,
     )
 
@@ -603,9 +740,13 @@ def validate_from_dataset(
 
     The dataset is partitioned by label exactly as in calibration: benign
     records validate the PFA, ``signal_label`` records validate recall.
-    Refuses on any case overlap with the calibration split.
+    Refuses when any held-out case (either label) was part of the
+    calibration split (either partition, any route) — manifest-wide hash
+    union, so cross-label and cross-route leakage both count. This is the
+    single-route entry point; multi-route manifests are rejected (use
+    :func:`validate_pfa` or :func:`validate_from_texts`).
     """
-    from cfar.harness import _case_hashes, _check_name, _resolve_dataset
+    from cfar.harness import _check_name, _resolve_dataset
 
     _check_name(route, "route")
     _check_name(signal_label, "signal_label")
@@ -614,23 +755,19 @@ def validate_from_dataset(
             f"route {route!r} is absent from the manifest; calibrated routes: "
             f"{sorted(manifest.routes)}"
         )
+    if len(manifest.routes) != 1:
+        raise ValidationError(
+            "validate_from_dataset is the single-route entry point; the "
+            f"manifest has {len(manifest.routes)} routes "
+            f"({sorted(manifest.routes)}). Use validate_pfa or "
+            "validate_from_texts for multi-route manifests."
+        )
     h0_cases, h1_cases = _resolve_dataset(records, signal_label)
     artifact = manifest.routes[route]
-    overlap = 0
-    checked = False
-    if artifact.h0_case_hashes is not None:
-        overlap += _multiset_overlap(artifact.h0_case_hashes, _case_hashes(h0_cases))
-        checked = True
-    if h1_cases and artifact.h1_case_hashes is not None:
-        overlap += _multiset_overlap(artifact.h1_case_hashes, _case_hashes(h1_cases))
-        checked = True
-    if checked and overlap > 0 and not allow_overlap:
-        raise ValidationError(
-            f"route {route!r}: {overlap} held-out case(s) overlap the "
-            "calibration split — refusing to validate on the same data "
-            "(exact-case hash match; duplicates counted). Pass "
-            "allow_overlap=True for a contaminated, descriptive-only report."
-        )
+    recorded_union, coverage_complete = _recorded_hash_union(manifest)
+    heldout_union = _heldout_hash_union({route: h0_cases}, {route: h1_cases} if h1_cases else None)
+    total_overlap = sum((recorded_union & heldout_union).values())
+    _overlap_refusal(total_overlap, allow_overlap)
     h0_scores, h1_scores = _score_single(scorer, h0_cases, h1_cases)
     expected_identity: dict[str, dict[str, str]] = {}
     if scorer_identity is not None:
@@ -647,21 +784,30 @@ def validate_from_dataset(
                 "recorded calibration prompt — this validation would "
                 "evaluate a different scorer."
             )
-    identity_checked = _check_identity(manifest, expected_identity)
-    overlap_counts = {route: overlap if checked else None}
+    identity_checked, unverified = _check_identity(manifest, expected_identity)
+    overlap_counts = {route: total_overlap}
     identical = {route: None}
+    h1_identical = {route: None}
     shared_values = {route: None}
     routes = _validate_routes(
         manifest, {route: h0_scores},
         None if h1_scores is None else {route: h1_scores},
-        overlap_counts, identical, shared_values,
+        overlap_counts, identical, h1_identical, shared_values,
     )
+    contaminated: bool | None
+    if total_overlap > 0:
+        contaminated = True
+    elif not coverage_complete:
+        contaminated = None
+    else:
+        contaminated = False
     return ValidationReport(
         cfar_version=__version__,
         created_at=datetime.now(timezone.utc).isoformat(),
         manifest_sha256=manifest.canonical_sha256(),
-        contaminated=_aggregate_contaminated(routes),
+        contaminated=contaminated,
         identity_checked=identity_checked,
+        unverified_routes=unverified,
         routes=routes,
     )
 

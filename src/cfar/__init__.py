@@ -4,7 +4,7 @@ from __future__ import annotations
 
 # NOTE: __version__ must be defined before the submodule imports below;
 # cfar.calibrator reads it at import time.
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 from cfar.adapters import from_cosine, from_logits, from_logprobs
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator, ThresholdCalibrator

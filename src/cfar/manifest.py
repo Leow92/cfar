@@ -66,6 +66,14 @@ class RouteArtifact:
     h0_sample: list[float] | None = field(default=None, repr=False)
     """Raw baseline H0 score sample — the drift monitor's genuine two-sample
     reference. Legacy manifests store only the 101-point fingerprint."""
+    h1_sample: list[float] | None = field(default=None, repr=False)
+    """Raw calibration H1 (signal) score sample, when H1 scores were given.
+    Lets held-out validation run its identical-sample check on the H1
+    partition too; None (with :attr:`n_h1_samples` == 0) when no H1 was
+    calibrated."""
+    n_h1_samples: int = 0
+    """Number of H1 (signal) calibration scores (0 when none). Pairs with
+    :attr:`h1_case_hashes` for hash-count consistency checks."""
     h0_case_hashes: list[str] | None = field(default=None, repr=False)
     """Sorted full SHA-256 hashes of the H0 calibration cases (texts level
     and above). Powers split protection: :mod:`cfar.validation` refuses to
@@ -184,6 +192,12 @@ class CalibrationManifest:
                         if item.get("h0_sample") is None
                         else [float(v) for v in item["h0_sample"]]
                     ),
+                    h1_sample=(
+                        None
+                        if item.get("h1_sample") is None
+                        else [float(v) for v in item["h1_sample"]]
+                    ),
+                    n_h1_samples=int(item.get("n_h1_samples", 0)),
                     h0_case_hashes=(
                         None
                         if item.get("h0_case_hashes") is None
