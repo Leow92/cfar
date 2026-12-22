@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-22** · Package version: **0.4.1** · Overall status: **calibration implemented and tested (161 tests green); independent held-out PFA validation still pending — see Known limitations**
+> Last updated: **2026-12-22** · Package version: **0.5.0** · Overall status: **calibration + held-out validation implemented and tested (194 tests green); validator validated by oracle control — see Verification**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,10 +10,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.4.1 |
+| Version | 0.5.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **161 / 161 passing** (`pytest -v`, ~7.4 s) |
+| Test suite | **194 / 194 passing** (`pytest -v`, ~11 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -33,9 +33,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes) |
 | `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report; prompt hashed by default — full 64-char digest — raw prompt opt-in via `include_prompt=True`); `scorer_identity=` recorded per route with automatic, conflict-checked `prompt_sha256`; mandatory advisory when the tail fallback engages |
 | `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein against the stored raw H0 sample; legacy fingerprint-only manifests report distances only — `ks_pvalue is None`, no alarm) |
+| `src/cfar/validation.py` | done | `validate_pfa` / `validate_from_texts` / `validate_from_dataset` — held-out PFA with exact Clopper-Pearson 95% limits and verdicts (`over_budget` / `conservative` / `inconclusive`; no global "validated" claim); split protection (multiset full-SHA-256 case-hash overlap refusal, order-invariant identical-sample detection at the scores level, `contaminated=None` when uncheckable); identity binding (manifest canonical SHA-256, recorded identity + prompt hash verified when supplied); `ValidationReport` JSON save/load |
 | `src/cfar/__main__.py` | done | `python -m cfar --help` / `--version` — terminal usage map (three entry levels) for humans and AI agents |
 | `src/cfar/__init__.py` | done | Public API re-exports, `__version__` |
-| `tests/` (6 files) | done | 147 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset |
+| `tests/` (7 files) | done | 194 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset, validation |
 | `examples/` (8 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); `email_bills.py` — zero-dependency end-to-end walkthrough; bank orchestrator suite — `bank_orchestrator.py` (multi-tool routing, Jinja2 prompt, near-miss negatives, drift), `bank_orchestrator_models.py` (real-model comparison: d3-edge vs mistral-small-latest vs keyword), `bank_three_levels.py` (same task at all three entry levels, verifies identical gammas) |
 | `pyproject.toml` | done | Metadata, deps, `pythonpath=["src"]` for pytest |
 | `README.md` | done | Usage-first README: three entry levels (raw scores / texts + scorer / labeled dataset) with the naming rule, quickstart, harness/dataset/schema/estimator references, scorer-channel quality table, PRD material (why / non-goals) demoted to reference sections |
@@ -104,13 +105,24 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 - [x] Two-sample KS + Wasserstein distance; `drift_detected = ks_pvalue < alpha` (default 0.01, per check)
 - [x] Legacy fingerprint-only manifests (pre-0.4): distances reported, `ks_pvalue is None`, `drift_detected is None`, `baseline_kind == "fingerprint"` — no reusable p-value, no alarm on an unvalidated null
 
+### Held-out validation (0.5.0)
+- [x] `validate_pfa(manifest, heldout_h0_scores, *, h1_scores=)` — realized held-out PFA per route with exact Clopper-Pearson 95% limits; two-sided exact binomial p-value as descriptive output only
+- [x] Verdicts from the CP limits: `over_budget` (lower > target), `conservative` (upper < target), `inconclusive` (otherwise — non-rejection is not proof of calibration); no global "validated" verdict; per-check family-wise caveat documented
+- [x] `validate_from_texts` / `validate_from_dataset` — same three entry levels as calibration; optional held-out H1 gives recall with exact 95% limits
+- [x] Split protection, text/dataset levels: full SHA-256 case hashes recorded per route at calibration (`h0_case_hashes` / `h1_case_hashes`); validation refuses any multiset overlap (duplicates counted); `allow_overlap=True` stamps `contaminated=True` (verdicts descriptive only); hashes detect exact-case overlap only and are not anonymization
+- [x] Split protection, scores level: order-invariant identical-sample detection vs the stored `h0_sample`; partial score-value overlap reported as a separate descriptive count (ambiguous under ties)
+- [x] `contaminated=None` — never `False` — when overlap cannot be checked (legacy manifests, raw-score calibration without a stored sample)
+- [x] Identity binding: report carries `manifest_sha256` (canonical JSON, stable across save/load); recorded scorer identity + prompt hash verified when supplied, mismatch refuses, unavailable says `identity_checked=False`
+- [x] `ValidationReport.summary() / to_dict() / save() / load()` — JSON audit trail bound to the exact calibration
+- [x] Validator validated: oracle-threshold control (false `over_budget` ~ nominal 2.5%), deliberate-overlap and wrong-identity controls, full sweep grid with MC uncertainty — `examples/heldout_validation_study.py`
+
 ---
 
 ## Last verification run
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **161 passed, 0 failed, 0 warnings** (~7.4 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **194 passed, 0 failed, 0 warnings** (~11 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
 | `pip install -e .` | OK — metadata + src layout valid |
 | EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; reference PFA = 0.050 (on the fitted model — not held-out validation) |
 | Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; reference PFA ≈ 0.05 |
@@ -121,6 +133,7 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `examples/bank_orchestrator.py` (2026-12-16) | Multi-tool bank router (4 tools, Jinja2 prompt, near-miss negatives): calibrates under system_pfa=0.05, 10/10 held-out exact tool-set matches (incl. multi-tool and no-tool cases); drift detection flags lexically-shifted benign traffic (KS p = 9e-36) while clearing stationary traffic. |
 | `examples/bank_orchestrator_models.py` (2026-12-16) | Real-model comparison on the bank dataset: d3-edge (Decision 3.0, 0.6B, native probability head) calibrates cleanly (mean recall 0.75, Wilson CI [0.67, 0.79]); mistral-small-latest via verbalized self-ratings is **uncalibratable** — constant H0 on 3/4 routes (cfar refuses, recorded as `ScorerFailure`); keyword stand-in wins on synthetic data (recall 0.86) but is circular by construction. Key finding: verbalized LLM self-ratings are a degenerate score channel; use native probability channels. |
 | `examples/bank_three_levels.py` (2026-12-16) | Same bank task at all three entry levels: raw scores / texts + ScoreFn / labeled dataset produce **bit-identical gammas** on all 4 routes (level 3 receives the per-route Šidák share, matching `system_pfa`'s internal split); 10/10 held-out gating. |
+| `examples/heldout_validation_study.py` (2026-12-22, 0.5.0) | **Validator validated.** Oracle control (threshold = true analytic quantile, R=100): false `over_budget` rate 1-6% per cell with Wilson 95% CIs — consistent with the nominal 2.5% at this R. Split controls: same-split and partial-overlap validation REFUSED; wrong scorer identity REFUSED; matching identity verified. Sweep (3 distributions x 3 methods x n_cal {30, 100, 300, 1000} x n_heldout {200, 1000}, R=100/cell, every cell printed): at n_cal >= 1000 realized held-out PFA concentrates on target 0.05 (90% of reps in [0.025, 0.075]); at n_cal=30 it swings [0.015, 0.185] with 27-44% of calibrations landing `over_budget` — small calibration samples are not reliably calibrated. Saturated scores (10% point mass at 1.0): fitted methods give realized PFA 0.10 (100% `over_budget`, KS advisory ~100%) or Beta-MLE convergence failures; `empirical` gives a vacuous 0.0 (threshold at the point mass). Honest failure modes, printed as such. |
 
 ### Real-model validation (`examples/`, 2026-11-12) — historical, pre-0.4 terminology
 
@@ -146,11 +159,12 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 
 - [x] Published on PyPI (`pip install cfar`)
 - [x] Initial commit created (v0.1.0: package + tests + examples)
-- [ ] **Held-out PFA validation pending (0.5.0):** the reported `reference_pfa` is computed on the distribution γ was derived from — near the target by construction, not independent validation. At small n the realized held-out PFA can swing far from the target (e.g. 2.2–9.0% at n=30 for a 5% target). A held-out validation workflow is the top 0.5.0 item.
-- [ ] Paired comparison tests (McNemar / paired bootstrap) for `compare_scorers` — candidates share H1 texts, so overlapping Wilson CIs are inconclusive; a paired test is the decisive comparison (0.5.0)
-- [ ] Sequential drift alarm budget — `DriftMonitor`'s `alpha` is per check; monitoring many routes or checking repeatedly inflates the family-wise alarm rate (0.5.0)
-- [ ] System-PFA validation on paired queries — the Šidák budget assumes independent per-route alarms; correlated scorers make it conservative, but the joint rate is not yet validated end-to-end (0.5.0)
-- [ ] Validation/test partition protection — nothing currently prevents calibrating and evaluating on the same split (0.5.0)
+- [x] Held-out PFA validation (0.5.0): `cfar.validation` — exact Clopper-Pearson verdicts, oracle-controlled; the study quantifies the small-n swing (realized PFA [0.015, 0.185] at n_cal=30 for a 5% target)
+- [x] Validation/test partition protection (0.5.0): multiset case-hash overlap refusal at the text/dataset levels, order-invariant identical-sample detection at the scores level
+- [ ] Paired comparison tests (McNemar / paired bootstrap) for `compare_scorers` — candidates share H1 texts, so overlapping Wilson CIs are inconclusive; a paired test is the decisive comparison (0.6.0)
+- [ ] Sequential drift alarm budget — `DriftMonitor`'s `alpha` is per check; monitoring many routes or checking repeatedly inflates the family-wise alarm rate (0.6.0)
+- [ ] System-PFA validation on paired queries — the Šidák budget assumes independent per-route alarms; correlated scorers make it conservative, but the joint rate is not yet validated end-to-end (0.6.0)
+- [ ] Held-out verdicts are per-route per-check; a family-wise verdict procedure (Šidák-corrected validation) is not implemented (0.6.0)
 - [ ] `beta_montecarlo` bootstrap CI uses the empirical quantile bootstrap (no per-resample Beta refit) — documented trade-off for speed
 - [ ] EVT bootstrap CI uses a semi-analytic mixture quantile (PWM refit) rather than a full MC per resample — documented trade-off for speed
 - [ ] KS p-values with fitted parameters are approximate (standard GOF caveat)
@@ -161,6 +175,18 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 ---
 
 ## Changelog
+
+### 0.5.0 — 2026-12-22
+The scientific-gap release: independent held-out PFA validation and split protection. Design corrections from review were incorporated before coding: exact Clopper-Pearson verdicts (not test/CI mixing), full multiset case hashes, `contaminated=None` semantics, canonical-JSON manifest binding, and a validator-validating study.
+
+- **New module `cfar.validation`** — the third verb (`validate_*`), same three entry levels as calibration: `validate_pfa` (raw held-out scores), `validate_from_texts` (texts + ScoreFn), `validate_from_dataset` (labeled held-out file). Per route: realized held-out PFA, exact Clopper-Pearson 95% limits, two-sided exact binomial p-value (descriptive only), optional held-out recall with exact limits.
+- **Verdicts from the CP limits, coherently:** `over_budget` (lower limit above target), `conservative` (upper limit below), `inconclusive` (otherwise — non-rejection is not proof of calibration). No global "validated" verdict; per-route checks are per-check with the family-wise caveat documented.
+- **Split protection.** Text/dataset levels: cfar records a full SHA-256 hash per calibration case (`h0_case_hashes` / `h1_case_hashes` in the manifest, threaded through all four text/dataset entry points); validation refuses any multiset overlap (duplicates counted), `allow_overlap=True` stamps `contaminated=True` with descriptive-only verdicts. Scores level: order-invariant identical-sample detection vs the stored H0 sample; partial score-value overlap reported separately (ambiguous under ties). Uncheckable overlap is `contaminated=None` — never `False`. Hashes detect exact-case overlap only, not near-duplicates, and are not anonymization.
+- **Scorer binding.** `CalibrationManifest.canonical_sha256()` hashes the canonical JSON (stable across save/load); every report carries it. Text/dataset validation verifies the recorded scorer identity and prompt hash when supplied — a mismatch refuses; unavailable says `identity_checked=False`.
+- **`ValidationReport`** — `summary()` (with contamination/identity honesty lines), `to_dict()`, `save()`/`load()` JSON audit trail.
+- **Validator validated** (`examples/heldout_validation_study.py`, R=100, seeded, every cell printed): oracle-threshold control shows false `over_budget` rates of 1-6% per cell (Wilson CIs) against the nominal 2.5%; same-split, partial-overlap, and wrong-identity controls all refuse correctly. The sweep quantifies the honest story: n_cal >= 1000 concentrates realized PFA on target; n_cal = 30 swings [0.015, 0.185] with 27-44% `over_budget`; saturated scores break the fitted methods (realized PFA 0.10, 100% `over_budget`, KS advisories ~100%, Beta-MLE convergence failures) while `empirical` yields a vacuous 0.0.
+- README: "Held-out validation" section with the study numbers; naming rule now three verbs; API map and usage map updated. `python -m cfar` lists the validate entry points.
+- +33 tests (194 total): CP limits vs the exact formula, verdict boundaries, identical/reordered sample refusal, multiset duplicate counting, legacy `None` semantics, identity matching/refusal/partial coverage, manifest-hash stability, report roundtrip, dataset-level same-split refusal.
 
 ### 0.4.1 — 2026-12-22
 Review-response patch: an external post-release audit of 0.4.0 found edge cases the changelog did not cover, including two that contradicted the new documentation. All ten findings were verified locally before fixing.
