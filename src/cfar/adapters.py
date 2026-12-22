@@ -1,8 +1,10 @@
 """Score adapters: convert raw model signals to bounded [0, 1] confidence scores.
 
 All adapters return ``float64`` NumPy arrays strictly bounded in ``[0.0, 1.0]``
-and reject ``NaN`` inputs. The library never touches text or PII — only these
-bounded numeric scores.
+and reject ``NaN`` inputs. Adapters never see text — only raw numeric
+signals. (The text-level harness passes texts to *your* ScoreFn; cfar
+itself never loads models, inspects, or persists input texts — but prompts
+you explicitly pass are recorded in the manifest, so treat them as data.)
 """
 
 from __future__ import annotations

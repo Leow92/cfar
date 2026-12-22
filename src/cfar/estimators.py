@@ -52,8 +52,12 @@ class EstimationResult:
     """95% bootstrap confidence interval for ``threshold``."""
     target_pfa: float
     """Requested probability of false alarm."""
-    simulated_pfa: float
-    """False-alarm rate observed on the samples behind ``threshold``."""
+    reference_pfa: float
+    """False-alarm rate of ``threshold`` on the reference distribution it was
+    derived from — the calibration sample itself (``empirical``) or the
+    fitted model draw (``beta_montecarlo`` / ``evt_montecarlo``). This is a
+    machinery check, **not** independent validation: it lands near
+    ``target_pfa`` by construction. Validate on a fresh held-out H0 sample."""
     method: EstimationMethod
     """Estimation strategy used."""
     n_samples: int
@@ -61,11 +65,23 @@ class EstimationResult:
     n_simulations: int
     """Monte Carlo draws behind gamma (0 for the empirical method)."""
     ks_pvalue: float
-    """Goodness-of-fit p-value (1.0 for the non-parametric empirical method)."""
+    """Goodness-of-fit p-value (1.0 for the non-parametric empirical method;
+    approximate when parameters were fitted from the same data)."""
     tail_params: dict[str, float]
     """Fitted tail parameters (empty for the empirical method)."""
     mc_samples: np.ndarray = field(repr=False)
     """Monte Carlo sample behind gamma (the H0 sample itself for empirical)."""
+    n_tail_exceedances: int = 0
+    """Tail exceedances behind the GPD fit (EVT only; 0 otherwise)."""
+    tail_extrapolated: bool = False
+    """True when the threshold extrapolates beyond the sample via a fitted
+    tail model; False when the empirical quantile was used (EVT with a too
+    thin tail falls back to the empirical quantile and records this)."""
+
+    @property
+    def simulated_pfa(self) -> float:
+        """Deprecated alias for :attr:`reference_pfa`."""
+        return self.reference_pfa
 
 
 def _validate_scores(scores: ArrayLike) -> np.ndarray:
@@ -133,13 +149,15 @@ def _estimate_empirical(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        simulated_pfa=float(np.mean(scores > threshold)),
+        reference_pfa=float(np.mean(scores > threshold)),
         method="empirical",
         n_samples=int(scores.size),
         n_simulations=0,
         ks_pvalue=1.0,
         tail_params={},
         mc_samples=scores,
+        n_tail_exceedances=0,
+        tail_extrapolated=False,
     )
 
 
@@ -166,13 +184,15 @@ def _estimate_beta(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        simulated_pfa=float(np.mean(mc > threshold)),
+        reference_pfa=float(np.mean(mc > threshold)),
         method="beta_montecarlo",
         n_samples=int(scores.size),
         n_simulations=int(n_simulations),
         ks_pvalue=float(ks.pvalue),
         tail_params={"a": float(a), "b": float(b)},
         mc_samples=mc,
+        n_tail_exceedances=0,
+        tail_extrapolated=True,
     )
 
 
@@ -308,6 +328,29 @@ def _estimate_evt(
 ) -> EstimationResult:
     z = logit(np.clip(scores, _EPS, 1.0 - _EPS))
     u, exceedances, p_tail = _extract_tail(z, tail_fraction)
+    if exceedances.size < _MIN_TAIL_EXCEEDANCES:
+        # Thin tail: a GPD fit on this few exceedances would be statistical
+        # decoration, not estimation. Fall back EXPLICITLY to the empirical
+        # quantile (no extrapolation) and record that it happened — the
+        # calibrator turns this into a mandatory advisory.
+        q = 1.0 - pfa
+        threshold = float(np.quantile(scores, q))
+        ci_low, ci_high = _bootstrap_quantile_ci(scores, q, n_bootstrap, rng)
+        return EstimationResult(
+            threshold=threshold,
+            ci_low=ci_low,
+            ci_high=ci_high,
+            target_pfa=pfa,
+            reference_pfa=float(np.mean(scores > threshold)),
+            method="evt_montecarlo",
+            n_samples=int(scores.size),
+            n_simulations=0,
+            ks_pvalue=1.0,
+            tail_params={},
+            mc_samples=scores,
+            n_tail_exceedances=int(exceedances.size),
+            tail_extrapolated=False,
+        )
     try:
         c, _, sigma = stats.genpareto.fit(exceedances, floc=0.0)
     except (ValueError, RuntimeError) as exc:
@@ -323,7 +366,7 @@ def _estimate_evt(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        simulated_pfa=float(np.mean(mc > threshold)),
+        reference_pfa=float(np.mean(mc > threshold)),
         method="evt_montecarlo",
         n_samples=int(scores.size),
         n_simulations=int(n_simulations),
@@ -335,6 +378,8 @@ def _estimate_evt(
             "tail_fraction": float(p_tail),
         },
         mc_samples=mc,
+        n_tail_exceedances=int(exceedances.size),
+        tail_extrapolated=True,
     )
 
 

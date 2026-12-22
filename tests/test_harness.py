@@ -331,6 +331,31 @@ class TestCompareScorers:
         with pytest.raises(ValidationError, match="constant"):
             _ = comparison.best
 
+    def test_summary_renders_when_all_candidates_failed(self):
+        constant = lambda texts: np.zeros(len(texts))  # noqa: E731
+        comparison = compare_scorers(
+            {"constant": constant},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        text = comparison.summary()
+        assert "CFAR Scorer Comparison" in text
+        assert "unset (no calibratable candidate)" in text
+        assert "constant" in text
+
+    def test_micro_recall_is_pooled_recall(self):
+        comparison = compare_scorers(
+            {"good": good_scorer()},
+            datasets(),
+            h1_texts=h1_datasets(),
+            target_pfa=0.05,
+        )
+        ranking = comparison.rankings[0]
+        # single route: pooled recall equals the per-route recall
+        assert ranking.micro_recall == pytest.approx(ranking.mean_h1_recall)
+        assert 0.0 <= ranking.micro_recall <= 1.0
+
     def test_ranks_good_scorer_first(self):
         comparison = compare_scorers(
             {"bad": bad_scorer(), "good": good_scorer()},
@@ -363,7 +388,7 @@ class TestCompareScorers:
         text = comparison.summary()
         assert "CFAR Scorer Comparison" in text
         assert "good" in text and "bad" in text
-        assert "Mean Recall" in text and "Recall 95% CI" in text
+        assert "Macro Rec" in text and "Micro Rec" in text and "Micro 95% CI" in text
         assert "target_pfa" in text and "check advisories" in text
 
     def test_recall_ci_brackets_estimate(self):

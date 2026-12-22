@@ -19,7 +19,7 @@ def baseline_scores(n: int = 3000, seed: int = 71) -> np.ndarray:
     return expit(np.random.default_rng(seed).normal(0.0, 1.0, size=n))
 
 
-def make_manifest() -> CalibrationManifest:
+def make_manifest(*, legacy_fingerprint: bool = False) -> CalibrationManifest:
     scores = baseline_scores()
     fingerprint = [float(v) for v in np.percentile(scores, np.linspace(0.0, 100.0, 101))]
     artifact = RouteArtifact(
@@ -28,7 +28,7 @@ def make_manifest() -> CalibrationManifest:
         ci_low=0.82,
         ci_high=0.86,
         target_pfa=0.05,
-        simulated_pfa=0.05,
+        reference_pfa=0.05,
         method="evt_montecarlo",
         n_samples=3000,
         n_simulations=100_000,
@@ -36,6 +36,9 @@ def make_manifest() -> CalibrationManifest:
         h1_recall=0.95,
         h0_quantiles=fingerprint,
         tail_params={"xi": -0.2, "sigma": 0.6, "u": 1.03, "tail_fraction": 0.15},
+        n_tail_exceedances=450,
+        tail_extrapolated=True,
+        h0_sample=None if legacy_fingerprint else [float(v) for v in scores],
     )
     return CalibrationManifest(
         cfar_version="0.1.0",
@@ -50,6 +53,7 @@ class TestDriftMonitor:
         monitor = DriftMonitor(make_manifest())
         report = monitor.check("router", baseline_scores(n=500, seed=99))
         assert report.route == "router"
+        assert report.baseline_kind == "sample"
         assert report.drift_detected is False
         assert report.ks_pvalue > 0.01
         assert 0.0 <= report.ks_statistic <= 1.0
@@ -64,6 +68,15 @@ class TestDriftMonitor:
         assert report.drift_detected is True
         assert report.ks_pvalue < 0.01
         assert report.live_median > report.baseline_median
+        assert report.wasserstein_distance > 0.05
+
+    def test_legacy_fingerprint_reports_distances_but_no_alarm(self):
+        monitor = DriftMonitor(make_manifest(legacy_fingerprint=True))
+        live = expit(np.random.default_rng(100).normal(1.0, 1.0, size=800))
+        report = monitor.check("router", live)
+        assert report.baseline_kind == "fingerprint"
+        assert report.drift_detected is None  # no validated null -> no alarm
+        assert report.ks_statistic > 0.0
         assert report.wasserstein_distance > 0.05
 
     def test_input_validation(self):
