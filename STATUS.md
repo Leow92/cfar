@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-22** · Package version: **0.4.0** · Overall status: **calibration implemented and tested (147 tests green); independent held-out PFA validation still pending — see Known limitations**
+> Last updated: **2026-12-22** · Package version: **0.4.1** · Overall status: **calibration implemented and tested (161 tests green); independent held-out PFA validation still pending — see Known limitations**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,10 +10,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.4.0 |
+| Version | 0.4.1 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **147 / 147 passing** (`pytest -v`, ~6.5 s) |
+| Test suite | **161 / 161 passing** (`pytest -v`, ~7.4 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -29,10 +29,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `src/cfar/adapters.py` | done | `from_logits`, `from_cosine`, `from_logprobs` — bounded `[0,1]` float64, NaN-rejecting |
 | `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget — macro and pooled micro recall, Wilson CI on micro; uncalibratable candidates recorded as `ScorerFailure` instead of aborting), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt + scorer identity recorded per route) |
 | `src/cfar/dataset.py` | done | `DatasetRecord` (frozen dataclass), `validate_dataset`, `load_dataset` — dependency-free `{"case", "label"}` schema validation |
-| `src/cfar/estimators.py` | done | `estimate_threshold` + `EstimationResult`; `empirical`, `beta_montecarlo`, `evt_montecarlo` (default); PWM GPD bootstrap CI; `reference_pfa` (renamed from `simulated_pfa`, alias kept); explicit empirical fallback for thin tails (`tail_extrapolated`, `n_tail_exceedances`) |
-| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity` (deployment verification), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard) |
-| `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report; prompt hashed by default, raw prompt opt-in via `include_prompt=True`); `scorer_identity=` recorded per route with automatic `prompt_sha256` |
-| `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein against the stored raw H0 sample; legacy fingerprint-only manifests report distances but no alarm) |
+| `src/cfar/estimators.py` | done | `estimate_threshold` + `EstimationResult`; `empirical`, `beta_montecarlo`, `evt_montecarlo` (default); PWM GPD bootstrap CI; `reference_pfa` (renamed from `simulated_pfa`, alias kept); explicit empirical fallback for thin tails; the 0.80-quantile tail fallback is recorded (`requested_tail_fraction`, `actual_tail_fraction`, `tail_fallback_used`) and never silent; `tail_extrapolated` means the target quantile lies in the modeled tail (Beta: beyond the sample), `model_based` records model usage separately |
+| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes) |
+| `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report; prompt hashed by default — full 64-char digest — raw prompt opt-in via `include_prompt=True`); `scorer_identity=` recorded per route with automatic, conflict-checked `prompt_sha256`; mandatory advisory when the tail fallback engages |
+| `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein against the stored raw H0 sample; legacy fingerprint-only manifests report distances only — `ks_pvalue is None`, no alarm) |
 | `src/cfar/__main__.py` | done | `python -m cfar --help` / `--version` — terminal usage map (three entry levels) for humans and AI agents |
 | `src/cfar/__init__.py` | done | Public API re-exports, `__version__` |
 | `tests/` (6 files) | done | 147 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset |
@@ -62,18 +62,19 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 ### Scoring harness
 - [x] `ScoreFn` contract: callable mapping a batch of texts to bounded `[0, 1]` scores (user composes model + adapter; cfar never loads models or inspects text)
 - [x] `calibrate_from_texts(scorers, h0_texts, h1_texts, ...)` — one call from raw texts to `CalibrationEvidence`; bare `ScoreFn` shortcut for single-route setups
-- [x] `compare_scorers(candidates, h0_texts, h1_texts, ...)` — calibrates every candidate on the same data under the same budget; ranks by mean H1 recall, then fewest advisories; pooled Wilson 95% CI on recall in `ScorerRanking` and the summary table (overlapping CIs = not distinguishable at that H1 sample size)
+- [x] `compare_scorers(candidates, h0_texts, h1_texts, ...)` — calibrates every candidate on the same data under the same budget; ranks by macro H1 recall (`mean_h1_recall`), then fewest advisories; `micro_recall` (pooled) carries the Wilson 95% CI in `ScorerRanking` and the summary table (non-overlapping CIs suggest a difference; overlapping CIs are inconclusive — paired test planned for 0.5.0)
 - [x] `calibrate_from_dataset` / `compare_scorers_on_dataset` — labeled datasets accepted directly (path or records); schema validated and H0/H1 partitioned by label
 - [x] Prompt audit trail: `RouteArtifact.prompt` (manifest field, backward-compatible JSON); `calibrate_from_dataset(prompt=...)`, `compare_scorers_on_dataset(prompts={candidate: prompt})`, `MultiRouteCalibrator.calibrate(prompts={route: prompt})` — the threshold is only valid for the prompt that produced it, so changing the prompt makes the manifest visibly stale
+- [x] Scorer identity through the comparison entry points: `compare_scorers(scorer_identity={candidate: {route: entries}})`, `compare_scorers_on_dataset(scorer_identity={candidate: entries})` — recorded per candidate for `verify_identity`
 - [x] `ScorerComparison.best` / `.summary()` — winner access + fixed-width ASCII ranking table; each ranking carries the full `CalibrationEvidence`
 - [x] Scorer output validation: 1-D, one score per text, failures wrapped in `ValidationError` with the candidate/route named
-- [x] Same `ScoreFn` used offline and at runtime — the cutoff cannot drift from the scoring path that produced it
+- [x] Same `ScoreFn` used offline and at runtime — the cutoff is derived from the scoring path that gates in production (model/prompt swaps behind the same interface are what `verify_identity` and `DriftMonitor` exist to catch)
 
 ### Estimators
 - [x] Input contract: 1-D, n >= 30, finite, in `[0,1]`, non-constant; `0 < target_pfa < 0.5`
 - [x] `empirical` — direct quantile + vectorized bootstrap 95% CI
 - [x] `beta_montecarlo` — Beta MLE fit (`floc=0, fscale=1`), KS GOF, MC quantile
-- [x] `evt_montecarlo` (default) — logit-space tail, GPD fit (`floc=0`), hybrid MC (empirical body + GPD tail); thin tails (< 10 exceedances) fall back explicitly to the empirical quantile, recorded via `tail_extrapolated=False` + `n_tail_exceedances`
+- [x] `evt_montecarlo` (default) — logit-space tail, GPD fit (`floc=0`), hybrid MC (empirical body + GPD tail); thin tails (< 10 exceedances) fall back explicitly to the empirical quantile, recorded via `tail_extrapolated=False` + `n_tail_exceedances`; when the requested tail is too thin and the 0.80-quantile fallback engages, `requested_tail_fraction` / `actual_tail_fraction` / `tail_fallback_used` record it (never silent); `tail_extrapolated` = target quantile in the modeled tail (Beta: beyond the sample), `model_based` = a fitted model participated — separate fields
 - [x] `reference_pfa` — PFA of γ on the distribution it was derived from (renamed from `simulated_pfa`; property alias kept, legacy JSON key accepted on load)
 - [x] Degenerate-tail and constant-input guards (`CalibrationError` / `ValidationError`)
 - [x] Saturated-score behavior pinned by tests (LLM yes/no point masses at the [0, 1] bounds): partial saturation calibrates with the KS advisory firing on the misspecified tail; a fully tied tail raises `CalibrationError`; `empirical` returns the boundary quantile
@@ -83,24 +84,25 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 ### Manifest & runtime gate
 - [x] `RouteArtifact` frozen dataclass (threshold, CI, PFAs, KS p-value, H1 recall, 101-point `h0_quantiles` fingerprint, tail params, prompt, tail-extrapolation fields, scorer identity, raw `h0_sample`)
 - [x] `CalibrationManifest.to_dict / save / load / from_dict` — JSON round-trip tested; pre-0.4 manifests (legacy `simulated_pfa` key, no 0.4 fields) load with defaults
-- [x] `CalibrationManifest.verify_identity(expected)` — diffs the deploying scorer identity against the recorded one; returns human-readable mismatch strings (missing route, unrecorded key, value mismatch)
+- [x] `CalibrationManifest.verify_identity(expected, strict=False)` — diffs the deploying scorer identity against the recorded one; partial by default (only listed routes/keys checked — an empty list is not full verification), `strict=True` also reports calibrated routes absent from `expected` and recorded keys left unchecked
 - [x] `RuntimeGate` — pre-cached `{route: threshold}` dict; `evaluate()` returns triggered routes ranked by score, `min_margin` filtering, unknown routes ignored
 - [x] `RuntimeGate.evaluate_detailed()` — `GateReport` classifies triggered / unchecked-calibrated / unknown / invalid routes with a `complete` flag (fail-open visibility)
-- [x] `RuntimeGate.evaluate(..., strict=True)` — raises on unchecked calibrated routes; the fail-open guard for production gateways
+- [x] `RuntimeGate.evaluate(..., strict=True)` — raises on unchecked calibrated routes and on routes absent from the manifest; the fail-open guard for production gateways
 
 ### Calibration
 - [x] `target_pfa` (scalar or per-route dict) XOR `system_pfa` — mutually exclusive, validated
 - [x] Šidák FWER: `alpha_route = 1 - (1 - alpha_sys)^(1/M)`
 - [x] `h1_recall = mean(h1 > gamma)`; advisories when recall < 0.90 or KS p < 0.05
 - [x] Thin-tail advisory: EVT fallback to the empirical quantile (< 10 tail exceedances) is recorded (`tail_extrapolated=False`, `n_tail_exceedances`) and reported as a mandatory advisory
-- [x] `scorer_identity=` — per-route identity entries (model, channel, dataset hash, ...) validated and recorded in the manifest; `prompt_sha256` added automatically when a prompt is given
+- [x] Tail-fallback advisory: when the requested tail is too thin and the 0.80-quantile fallback engages, a mandatory advisory reports the requested vs actual tail fraction
+- [x] `scorer_identity=` — per-route identity entries (model, channel, dataset hash, ...) validated and recorded in the manifest; `prompt_sha256` computed by cfar and conflict-checked when a prompt is given
 - [x] `CalibrationEvidence.summary()` — fixed-width ASCII table
 - [x] `export_report()` — self-contained HTML, inline SVG histograms (H0/H1 + dashed γ line), no external resources; prompt rendered as SHA-256 by default, raw prompt only with `include_prompt=True` (may contain secrets/PII — opt in deliberately)
 
 ### Monitoring
 - [x] `DriftMonitor.check()` — n >= 20 live scores vs the raw H0 sample stored in the manifest (genuine two-sample KS)
 - [x] Two-sample KS + Wasserstein distance; `drift_detected = ks_pvalue < alpha` (default 0.01, per check)
-- [x] Legacy fingerprint-only manifests (pre-0.4): distances reported, `drift_detected is None`, `baseline_kind == "fingerprint"` — no alarm on an unvalidated null
+- [x] Legacy fingerprint-only manifests (pre-0.4): distances reported, `ks_pvalue is None`, `drift_detected is None`, `baseline_kind == "fingerprint"` — no reusable p-value, no alarm on an unvalidated null
 
 ---
 
@@ -108,10 +110,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **147 passed, 0 failed, 0 warnings** (~6.5 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **161 passed, 0 failed, 0 warnings** (~7.4 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
 | `pip install -e .` | OK — metadata + src layout valid |
-| EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; simulated PFA = 0.050 |
-| Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; simulated PFA ≈ 0.05 |
+| EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; reference PFA = 0.050 (on the fitted model — not held-out validation) |
+| Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; reference PFA ≈ 0.05 |
 | Calibration speed (EVT, n = 2000–5000) | ~120 ms per route (budget: < 250 ms) |
 | `RuntimeGate.evaluate()` latency | < 0.1 ms per call (dict-cached lookup) |
 | Drift detection (synthetic) | stationary → no drift (KS p = 0.93); shifted → drift flagged |
@@ -120,7 +122,13 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 | `examples/bank_orchestrator_models.py` (2026-12-16) | Real-model comparison on the bank dataset: d3-edge (Decision 3.0, 0.6B, native probability head) calibrates cleanly (mean recall 0.75, Wilson CI [0.67, 0.79]); mistral-small-latest via verbalized self-ratings is **uncalibratable** — constant H0 on 3/4 routes (cfar refuses, recorded as `ScorerFailure`); keyword stand-in wins on synthetic data (recall 0.86) but is circular by construction. Key finding: verbalized LLM self-ratings are a degenerate score channel; use native probability channels. |
 | `examples/bank_three_levels.py` (2026-12-16) | Same bank task at all three entry levels: raw scores / texts + ScoreFn / labeled dataset produce **bit-identical gammas** on all 4 routes (level 3 receives the per-route Šidák share, matching `system_pfa`'s internal split); 10/10 held-out gating. |
 
-### Real-model validation (`examples/`, 2026-11-12)
+### Real-model validation (`examples/`, 2026-11-12) — historical, pre-0.4 terminology
+
+> Superseded wording below: "PFA held exactly" means the *reference* PFA
+> matched the target on the calibration distribution — near the target by
+> construction, **not** independent held-out validation (see 0.4.0's
+> `reference_pfa` rename). "Production-viable" was the assessment on that
+> sample, not a guarantee. Kept as history.
 
 Orchestrator demo: 1 tool (calculator) + 1 sub-agent (KB endpoint); real data
 (H0 = Dolly-15k instructions, H1 = GSM8K math / SQuAD factual questions);
@@ -153,6 +161,20 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 ---
 
 ## Changelog
+
+### 0.4.1 — 2026-12-22
+Review-response patch: an external post-release audit of 0.4.0 found edge cases the changelog did not cover, including two that contradicted the new documentation. All ten findings were verified locally before fixing.
+
+- **EVT no longer silently changes the requested tail.** When the requested tail has fewer than 10 exceedances and the 0.80-quantile fallback engages (e.g. n=100, tail_fraction=0.05 → GPD fitted on a 20% tail), the result now records `requested_tail_fraction`, `actual_tail_fraction`, and `tail_fallback_used`, and the calibrator attaches a mandatory advisory naming both fractions.
+- **`tail_extrapolated` no longer overclaims.** It is now True only when the target quantile lies inside the modeled tail (EVT: `target_pfa < actual_tail_fraction`; Beta: quantile beyond the observed sample). A body quantile (e.g. target_pfa=0.20 with a 10% tail) is `tail_extrapolated=False`. New `model_based` field records whether a fitted model participated at all — the two are not synonyms.
+- **`verify_identity` no longer gives false confidence.** Documented as a partial check by default (an empty list means "everything I checked matches", not "fully verified"); `strict=True` also reports calibrated routes absent from the expected identity and recorded keys left unchecked.
+- **`prompt_sha256` is conflict-checked.** cfar always computes the hash from the recorded prompt; a caller-supplied `prompt_sha256` that disagrees raises `ValidationError` (previously recorded verbatim).
+- **Legacy drift reports carry no p-value.** Fingerprint baselines now return `ks_pvalue=None` (previously a real-looking number computed against ordered quantiles — not a valid null). Distances only, as documented.
+- **Strict gate rejects unknown routes.** `evaluate(..., strict=True)` now raises when the score mapping contains routes absent from the manifest (deployment inconsistency), in addition to unchecked calibrated routes.
+- **HTML report shows the full 64-char prompt digest** (previously the first 16 hex chars, labeled "Prompt SHA-256" without saying it was truncated).
+- **`scorer_identity` threaded through `compare_scorers`** (`{candidate: {route: entries}}`) **and `compare_scorers_on_dataset`** (`{candidate: entries}`), closing the doc/code gap the STATUS harness row implied.
+- **Claim sweep completed:** README "holds the false-alarm budget exactly" → "enforces the budget on the calibration distribution; validate on held-out H0"; "non-overlapping CIs imply separation" → "suggest a difference; use a paired test for inference" (summary line, README, STATUS checklist); STATUS historical verification entries ("PFA held exactly", "production-viable") marked superseded with the reference-PFA caveat; "the cutoff cannot drift" checklist item softened.
+- +14 tests (161 total).
 
 ### 0.4.0 — 2026-12-22
 Correctness, honest interfaces, release safety. Responds to an external code review that found real bugs; every claim in README/STATUS was re-audited against the code.

@@ -458,9 +458,9 @@ class ScorerComparison:
             f"Budget: {budget} - PFA targeted on the fitted H0 model "
             "(check advisories); ranked by macro H1 recall, then fewest "
             "advisories. The 95% CI is on the micro (pooled) recall; "
-            "non-overlapping CIs imply separation, but overlapping CIs "
+            "non-overlapping CIs suggest a difference, overlapping CIs "
             "are inconclusive — candidates share the same H1 texts, so "
-            "use a paired test for a decisive comparison."
+            "use a paired test for inference."
         )
         return "\n".join(lines)
 
@@ -490,6 +490,7 @@ def _rank_candidates(
     tail_fraction: float,
     random_state: int | np.random.Generator | None,
     candidate_prompts: Mapping[str, Mapping[str, str]] | None = None,
+    candidate_identity: Mapping[str, Mapping[str, Mapping[str, str]]] | None = None,
 ) -> "ScorerComparison":
     """Calibrate every candidate on the same texts and rank them best-first.
 
@@ -507,6 +508,10 @@ def _rank_candidates(
                 n_simulations=n_simulations, n_bootstrap=n_bootstrap,
                 tail_fraction=tail_fraction, random_state=random_state,
                 prompts=None if candidate_prompts is None else candidate_prompts.get(name),
+                scorer_identity=(
+                    None if candidate_identity is None
+                    else candidate_identity.get(name)
+                ),
             )
             successes = 0.0
             n_h1 = 0
@@ -554,6 +559,7 @@ def compare_scorers(
     h1_texts: Mapping[str, Sequence[str]],
     *,
     prompts: Mapping[str, str | Mapping[str, str]] | None = None,
+    scorer_identity: Mapping[str, Mapping[str, Mapping[str, str]]] | None = None,
     target_pfa: float | Mapping[str, float] | None = None,
     system_pfa: float | None = None,
     method: Any = "evt_montecarlo",
@@ -586,6 +592,14 @@ def compare_scorers(
             candidate's manifest so the audit trail shows which prompt
             produced which threshold. Candidates absent from the mapping
             record no prompt.
+        scorer_identity: optional mapping of candidate name to a mapping of
+            route name to identity entries (e.g. model, channel, dataset
+            hash) — recorded in each candidate's manifest for deployment
+            verification via
+            :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
+            Candidates absent from the mapping record no identity (a
+            ``prompt_sha256`` is still added automatically for candidates
+            with a prompt).
         target_pfa, system_pfa, method, n_simulations, n_bootstrap,
         tail_fraction, random_state: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
@@ -639,12 +653,58 @@ def compare_scorers(
                         f"prompt for candidate {name!r} must be a non-empty string"
                     )
                 candidate_prompts[name] = {route: prompt for route in h0}
+    candidate_identity = None
+    if scorer_identity is not None:
+        if not isinstance(scorer_identity, Mapping):
+            raise ValidationError(
+                "scorer_identity must be a mapping of candidate name to "
+                "route identity entries"
+            )
+        unknown = sorted(set(scorer_identity) - set(candidates))
+        if unknown:
+            raise ValidationError(
+                f"scorer_identity contains unknown candidates: {unknown}"
+            )
+        candidate_identity = {}
+        for name, routes in scorer_identity.items():
+            if not isinstance(routes, Mapping) or not routes:
+                raise ValidationError(
+                    f"scorer_identity for candidate {name!r} must be a "
+                    "non-empty mapping of route name to identity entries"
+                )
+            unknown_routes = sorted(set(routes) - set(h0))
+            if unknown_routes:
+                raise ValidationError(
+                    f"scorer_identity for candidate {name!r} contains "
+                    f"unknown routes: {unknown_routes}"
+                )
+            for route, entries in routes.items():
+                if not isinstance(entries, Mapping) or not entries:
+                    raise ValidationError(
+                        f"scorer_identity for candidate {name!r} route "
+                        f"{route!r} must be a non-empty mapping"
+                    )
+                for key, value in entries.items():
+                    if not isinstance(key, str) or not key.strip():
+                        raise ValidationError(
+                            f"scorer_identity for candidate {name!r} route "
+                            f"{route!r} has an empty key"
+                        )
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValidationError(
+                            f"scorer_identity for candidate {name!r} route "
+                            f"{route!r} key {key!r} must be a non-empty string"
+                        )
+            candidate_identity[name] = {
+                route: dict(entries) for route, entries in routes.items()
+            }
     return _rank_candidates(
         candidates, h0, h1,
         target_pfa=target_pfa, system_pfa=system_pfa, method=method,
         n_simulations=n_simulations, n_bootstrap=n_bootstrap,
         tail_fraction=tail_fraction, random_state=random_state,
         candidate_prompts=candidate_prompts,
+        candidate_identity=candidate_identity,
     )
 
 
@@ -655,6 +715,7 @@ def compare_scorers_on_dataset(
     route: str,
     signal_label: str,
     prompts: Mapping[str, str] | None = None,
+    scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
     target_pfa: float | Mapping[str, float] | None = None,
     system_pfa: float | None = None,
     method: Any = "evt_montecarlo",
@@ -684,6 +745,11 @@ def compare_scorers_on_dataset(
             / prompt behind its scorer; recorded in each candidate's
             manifest so the audit trail shows which prompt produced which
             threshold. Candidates absent from the mapping record no prompt.
+        scorer_identity: optional mapping of candidate name to identity
+            entries (e.g. model, channel, dataset hash) for the single
+            route — recorded in each candidate's manifest for deployment
+            verification via
+            :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
         target_pfa, system_pfa, method, n_simulations, n_bootstrap,
         tail_fraction, random_state: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
@@ -727,6 +793,38 @@ def compare_scorers_on_dataset(
                 raise ValidationError(
                     f"prompt for candidate {name!r} must be a non-empty string"
                 )
+    candidate_identity = None
+    if scorer_identity is not None:
+        if not isinstance(scorer_identity, Mapping):
+            raise ValidationError(
+                "scorer_identity must be a mapping of candidate name to "
+                "identity entries"
+            )
+        unknown = sorted(set(scorer_identity) - set(candidates))
+        if unknown:
+            raise ValidationError(
+                f"scorer_identity contains unknown candidates: {unknown}"
+            )
+        for name, entries in scorer_identity.items():
+            if not isinstance(entries, Mapping) or not entries:
+                raise ValidationError(
+                    f"scorer_identity for candidate {name!r} must be a "
+                    "non-empty mapping of identity key to value"
+                )
+            for key, value in entries.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValidationError(
+                        f"scorer_identity for candidate {name!r} has an empty key"
+                    )
+                if not isinstance(value, str) or not value.strip():
+                    raise ValidationError(
+                        f"scorer_identity for candidate {name!r} key {key!r} "
+                        "must be a non-empty string"
+                    )
+        candidate_identity = {
+            name: {route: dict(entries)}
+            for name, entries in scorer_identity.items()
+        }
     wrapped = {name: {route: scorer} for name, scorer in candidates.items()}
     candidate_prompts = (
         None if prompts is None
@@ -738,4 +836,5 @@ def compare_scorers_on_dataset(
         n_simulations=n_simulations, n_bootstrap=n_bootstrap,
         tail_fraction=tail_fraction, random_state=random_state,
         candidate_prompts=candidate_prompts,
+        candidate_identity=candidate_identity,
     )

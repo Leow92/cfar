@@ -76,6 +76,7 @@ class TestDriftMonitor:
         report = monitor.check("router", live)
         assert report.baseline_kind == "fingerprint"
         assert report.drift_detected is None  # no validated null -> no alarm
+        assert report.ks_pvalue is None  # and no reusable pseudo-p-value
         assert report.ks_statistic > 0.0
         assert report.wasserstein_distance > 0.05
 

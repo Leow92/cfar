@@ -49,15 +49,35 @@ def _validate_h1(scores: ArrayLike) -> np.ndarray:
     return arr
 
 
+def _tail_label(artifact: RouteArtifact) -> str:
+    """One-line honest description of how the tail behind gamma was produced."""
+    if artifact.method == "evt_montecarlo":
+        if not artifact.model_based:
+            return "empirical (thin-tail fallback)"
+        return "GPD (extrapolated)" if artifact.tail_extrapolated else "GPD (body quantile)"
+    if artifact.method == "beta_montecarlo":
+        return "Beta model" + (" (extrapolated)" if artifact.tail_extrapolated else "")
+    return "empirical"
+
+
 def _route_advisories(result: EstimationResult, h1_recall: float | None) -> list[str]:
     """Human-readable advisory strings for one calibrated route."""
     advisories: list[str] = []
-    if result.method == "evt_montecarlo" and not result.tail_extrapolated:
+    if result.method == "evt_montecarlo" and not result.model_based:
         advisories.append(
             f"tail had only {result.n_tail_exceedances} exceedances (minimum "
             f"10 for a GPD fit); the threshold is the EMPIRICAL quantile "
             "with no tail extrapolation. Collect more calibration samples "
             "before trusting the extreme tail."
+        )
+    elif result.method == "evt_montecarlo" and result.tail_fallback_used:
+        advisories.append(
+            f"requested tail_fraction {result.requested_tail_fraction:.2f} had "
+            "fewer than 10 exceedances; cfar used the 0.80-quantile fallback "
+            f"(actual tail fraction {result.actual_tail_fraction:.2f}). The "
+            "GPD was fitted on a WIDER tail than requested — recorded as "
+            "actual_tail_fraction. Collect more calibration samples or set "
+            "tail_fraction explicitly."
         )
     if h1_recall is not None and h1_recall < _H1_RECALL_TARGET:
         advisories.append(
@@ -294,7 +314,8 @@ class CalibrationEvidence:
                 digest = hashlib.sha256(artifact.prompt.encode("utf-8")).hexdigest()
                 parts.append(
                     f"<div class='card'><div class='k'>Prompt SHA-256</div>"
-                    f"<div class='v'>{esc(digest[:16])}&hellip;</div></div>"
+                    f"<div class='v' style='font-size:0.72rem;"
+                    f"word-break:break-all'>{esc(digest)}</div></div>"
                 )
                 if include_prompt:
                     parts.append(
@@ -348,10 +369,18 @@ class CalibrationEvidence:
             ("H1 Recall", "-" if artifact.h1_recall is None else f"{artifact.h1_recall:.4f}"),
             ("KS p-value", f"{artifact.ks_pvalue:.4g}"),
             ("Method", artifact.method),
-            ("Tail extrapolated", "yes" if artifact.tail_extrapolated else "no (empirical)"),
+            ("Tail", _tail_label(artifact)),
             ("Calibration samples", f"{artifact.n_samples:,}"),
             ("MC simulations", f"{artifact.n_simulations:,}"),
         ]
+        if artifact.tail_fallback_used and artifact.actual_tail_fraction is not None:
+            entries.append(
+                (
+                    "Tail fraction",
+                    f"requested {artifact.requested_tail_fraction:.2f}, "
+                    f"used {artifact.actual_tail_fraction:.2f}",
+                )
+            )
         cells = "".join(
             f"<div class='card'><div class='k'>{esc(key)}</div>"
             f"<div class='v'>{esc(value)}</div></div>"
@@ -512,10 +541,19 @@ class MultiRouteCalibrator:
             identity = None
             if scorer_identity is not None or prompt is not None:
                 identity = dict(scorer_identity.get(route, {})) if scorer_identity else {}
-                if prompt is not None and "prompt_sha256" not in identity:
-                    identity["prompt_sha256"] = hashlib.sha256(
-                        prompt.encode("utf-8")
-                    ).hexdigest()
+                if prompt is not None:
+                    # cfar computes the prompt hash itself; a caller-supplied
+                    # value is only accepted when it matches the real prompt.
+                    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                    supplied = identity.get("prompt_sha256")
+                    if supplied is not None and supplied != digest:
+                        raise ValidationError(
+                            f"scorer_identity for route {route!r} supplies a "
+                            "prompt_sha256 that does not match the recorded "
+                            "prompt; cfar computes the hash itself — remove "
+                            "the entry or fix the prompt"
+                        )
+                    identity["prompt_sha256"] = digest
                 if not identity:
                     identity = None
             artifacts[route] = RouteArtifact(
@@ -535,6 +573,10 @@ class MultiRouteCalibrator:
                 prompt=prompt,
                 n_tail_exceedances=result.n_tail_exceedances,
                 tail_extrapolated=result.tail_extrapolated,
+                model_based=result.model_based,
+                requested_tail_fraction=result.requested_tail_fraction,
+                actual_tail_fraction=result.actual_tail_fraction,
+                tail_fallback_used=result.tail_fallback_used,
                 scorer=identity,
                 h0_sample=[float(v) for v in h0_arr],
             )

@@ -118,7 +118,7 @@ class TestMultiRouteCalibrator:
         loaded = CalibrationManifest.load(path)
         assert loaded == evidence.manifest
         raw = json.loads(path.read_text())
-        assert raw["cfar_version"] == "0.4.0"
+        assert raw["cfar_version"] == "0.4.1"
         assert raw["system_pfa_budget"] is None
         assert len(raw["routes"]["intent_router"]["h0_quantiles"]) == 101
 
@@ -143,6 +143,9 @@ class TestMultiRouteCalibrator:
         )
         report = evidence.export_report(tmp_path / "report.html").read_text()
         assert "Prompt SHA-256" in report
+        # the FULL 64-char digest is shown (audit artifact, not truncated)
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        assert digest in report
         assert prompt not in report  # raw prompt is opt-in only
 
     def test_export_report_includes_prompt_when_opted_in(self, tmp_path):
@@ -248,6 +251,48 @@ class TestScorerIdentity:
                 make_h0_scores(), scorer_identity={"intent_router": {"model": 3}}
             )
 
+    def test_verify_identity_strict_reports_coverage_gaps(self):
+        identity = {
+            "intent_router": {"model": "d3-edge", "channel": "prob"},
+            "guardrail": {"model": "m2"},
+        }
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            make_h0_scores(), scorer_identity=identity
+        )
+        # partial check: only listed keys compared -> no mismatches
+        assert evidence.manifest.verify_identity(
+            {"intent_router": {"model": "d3-edge"}}
+        ) == []
+        # strict: absent route + unchecked key are reported
+        strict = evidence.manifest.verify_identity(
+            {"intent_router": {"model": "d3-edge"}}, strict=True
+        )
+        assert len(strict) == 2
+        assert any("guardrail" in m and "absent from the expected" in m for m in strict)
+        assert any("channel" in m and "not checked" in m for m in strict)
+        # strict with complete coverage -> clean
+        assert evidence.manifest.verify_identity(identity, strict=True) == []
+
+    def test_prompt_sha256_conflict_rejected(self):
+        calibrator = MultiRouteCalibrator(target_pfa=0.05)
+        prompt = "the actual prompt"
+        correct = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        with pytest.raises(ValidationError, match="prompt_sha256"):
+            calibrator.calibrate(
+                make_h0_scores(),
+                prompts={"intent_router": prompt},
+                scorer_identity={"intent_router": {"prompt_sha256": "deadbeef"}},
+            )
+        # the correct hash is accepted (idempotent)
+        evidence = calibrator.calibrate(
+            make_h0_scores(),
+            prompts={"intent_router": prompt},
+            scorer_identity={"intent_router": {"prompt_sha256": correct}},
+        )
+        assert evidence.manifest.routes["intent_router"].scorer == {
+            "prompt_sha256": correct
+        }
+
 
 class TestTailExtrapolation:
     def test_thin_tail_advisory_and_fields(self):
@@ -256,8 +301,26 @@ class TestTailExtrapolation:
         )
         artifact = evidence.manifest.routes["intent_router"]
         assert artifact.tail_extrapolated is False
+        assert artifact.model_based is False
+        assert artifact.tail_fallback_used is True
         assert 0 <= artifact.n_tail_exceedances < 10
         assert any("EMPIRICAL" in a for a in evidence.advisories["intent_router"])
+
+    def test_tail_fallback_advisory_and_fields(self):
+        # requested 5% tail on n=100 -> 0.80-quantile fallback engages;
+        # mandatory advisory, requested/actual recorded in the artifact
+        evidence = MultiRouteCalibrator(target_pfa=0.05, tail_fraction=0.05).calibrate(
+            {"intent_router": h0(n=100, seed=11)}
+        )
+        artifact = evidence.manifest.routes["intent_router"]
+        assert artifact.tail_fallback_used is True
+        assert artifact.model_based is True
+        assert artifact.requested_tail_fraction == pytest.approx(0.05)
+        assert artifact.actual_tail_fraction == pytest.approx(0.20, abs=0.01)
+        assert artifact.tail_extrapolated is True  # 0.05 < 0.20
+        advisories = evidence.advisories["intent_router"]
+        assert any("0.80-quantile fallback" in a for a in advisories)
+        assert any("WIDER tail" in a for a in advisories)
 
     def test_normal_tail_extrapolated_without_advisory(self):
         evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(make_h0_scores())
@@ -391,6 +454,15 @@ class TestRuntimeGate:
         with pytest.raises(ValidationError, match="strict"):
             gate.evaluate({"a": ta + 0.01}, strict=True)
         assert gate.evaluate({"a": ta + 0.01, "b": 0.01}, strict=True) == ["a"]
+
+    def test_strict_rejects_unknown_routes(self):
+        evidence = self._evidence()
+        gate = RuntimeGate(evidence.manifest)
+        ta = evidence.thresholds["a"]
+        with pytest.raises(ValidationError, match="absent from the manifest"):
+            gate.evaluate({"a": ta + 0.01, "b": 0.01, "mystery": 0.5}, strict=True)
+        # non-strict keeps ignoring unknown routes
+        assert gate.evaluate({"a": ta + 0.01, "b": 0.01, "mystery": 0.5}) == ["a"]
 
     def test_invalid_scores_rejected(self):
         gate = RuntimeGate(self._evidence().manifest)
