@@ -16,6 +16,7 @@ from cfar import __version__
 from cfar.estimators import EstimationMethod, EstimationResult, estimate_threshold
 from cfar.exceptions import ValidationError
 from cfar.manifest import CalibrationManifest, RouteArtifact
+from cfar.predicate import exceeds
 
 __all__ = ["CalibrationEvidence", "MultiRouteCalibrator", "ThresholdCalibrator"]
 
@@ -652,7 +653,7 @@ class MultiRouteCalibrator:
             h1_recall: float | None = None
             if h1_scores is not None and route in h1_scores:
                 h1_arr = _validate_h1(h1_scores[route])
-                h1_recall = float(np.mean(h1_arr > result.threshold))
+                h1_recall = float(np.mean(exceeds(h1_arr, result.threshold)))
             advisories[route] = _route_advisories(result, h1_recall)
             fingerprint = np.percentile(h0_arr, np.linspace(0.0, 100.0, 101))
             prompt = None if prompts is None else prompts.get(route)

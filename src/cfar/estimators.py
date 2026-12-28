@@ -28,6 +28,7 @@ from scipy import stats
 from scipy.special import expit, logit
 
 from cfar.exceptions import CalibrationError, ValidationError
+from cfar.predicate import exceeds
 
 __all__ = ["EstimationMethod", "EstimationResult", "estimate_threshold"]
 
@@ -167,7 +168,7 @@ def _estimate_empirical(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        reference_pfa=float(np.mean(scores > threshold)),
+        reference_pfa=float(np.mean(exceeds(scores, threshold))),
         method="empirical",
         n_samples=int(scores.size),
         n_simulations=0,
@@ -202,7 +203,7 @@ def _estimate_beta(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        reference_pfa=float(np.mean(mc > threshold)),
+        reference_pfa=float(np.mean(exceeds(mc, threshold))),
         method="beta_montecarlo",
         n_samples=int(scores.size),
         n_simulations=int(n_simulations),
@@ -369,7 +370,7 @@ def _estimate_evt(
             ci_low=ci_low,
             ci_high=ci_high,
             target_pfa=pfa,
-            reference_pfa=float(np.mean(scores > threshold)),
+            reference_pfa=float(np.mean(exceeds(scores, threshold))),
             method="evt_montecarlo",
             n_samples=int(scores.size),
             n_simulations=0,
@@ -398,7 +399,7 @@ def _estimate_evt(
         ci_low=ci_low,
         ci_high=ci_high,
         target_pfa=pfa,
-        reference_pfa=float(np.mean(mc > threshold)),
+        reference_pfa=float(np.mean(exceeds(mc, threshold))),
         method="evt_montecarlo",
         n_samples=int(scores.size),
         n_simulations=int(n_simulations),

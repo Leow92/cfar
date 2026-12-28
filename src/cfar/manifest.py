@@ -8,10 +8,21 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from numpy.typing import ArrayLike
+
 from cfar.decision import RouteDecision, decide_route
 from cfar.exceptions import ValidationError
+from cfar.predicate import exceeds
 
-__all__ = ["RouteArtifact", "CalibrationManifest", "GateReport", "RuntimeGate"]
+__all__ = [
+    "RouteArtifact",
+    "CalibrationManifest",
+    "GateReport",
+    "RuntimeGate",
+    "RouteDiff",
+    "ManifestDiff",
+    "compare_manifests",
+]
 
 
 @dataclass(frozen=True)
@@ -412,7 +423,7 @@ class RuntimeGate:
             if value != value or value < 0.0 or value > 1.0:
                 invalid.append(route)
                 continue
-            if value > threshold:
+            if exceeds(value, threshold):
                 triggered.append((route, value))
         unchecked = sorted(set(thresholds) - set(scores))
         unknown = sorted(set(scores) - set(thresholds))
@@ -487,7 +498,7 @@ class RuntimeGate:
                     f"score for route {route!r} must be a finite value in [0, 1], "
                     f"got {score!r}"
                 )
-            if value > threshold:
+            if exceeds(value, threshold):
                 triggered.append((route, value))
         if not triggered:
             return []
@@ -549,3 +560,274 @@ class RuntimeGate:
             policy=policy,
             identity_verified=identity_verified,
         )
+
+    def exceeds(self, route: str, score: float) -> bool:
+        """Strict exceedance under the calibrated contract: score > threshold.
+
+        This is the one comparison a runtime should hand-roll *never*.
+        cfar calibrates ``P(score > gamma | H0)`` with strict exceedance;
+        an ``>=`` at one call site fires on score atoms the budget never
+        accounted for, and validation — which counts with this operator —
+        cannot see the mismatch. ``score == threshold`` returns False.
+
+        Args:
+            route: a calibrated route name.
+            score: a finite score in ``[0, 1]``.
+
+        Returns:
+            True when the score strictly exceeds the route's threshold.
+
+        Raises:
+            ValidationError: unknown route, or a non-numeric / non-finite
+                / out-of-range score.
+        """
+        threshold = self._thresholds.get(route)
+        if threshold is None:
+            raise ValidationError(
+                f"route {route!r} is not calibrated; calibrated routes: "
+                f"{sorted(self._thresholds)}"
+            )
+        try:
+            value = float(score)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                f"score for route {route!r} must be numeric: {exc}"
+            ) from exc
+        if value != value or value < 0.0 or value > 1.0:
+            raise ValidationError(
+                f"score for route {route!r} must be a finite value in "
+                f"[0, 1], got {score!r}"
+            )
+        return bool(exceeds(value, threshold))
+
+
+@dataclass(frozen=True)
+class RouteDiff:
+    """Deterministic per-route diff between two manifest artifacts."""
+
+    route: str
+    status: str
+    """``"unchanged"``, ``"changed"``, ``"added"`` (only in new), or
+    ``"removed"`` (only in old)."""
+    old_threshold: float | None
+    new_threshold: float | None
+    threshold_delta: float | None
+    """``new - old``; None when the route exists in only one manifest."""
+    old_ci: tuple[float, float] | None = None
+    new_ci: tuple[float, float] | None = None
+    changed_fields: list[str] = field(default_factory=list)
+    """Artifact fields that differ (threshold, ci, target_pfa, method,
+    n_samples, prompt, scorer identity, score_semantics)."""
+
+
+@dataclass(frozen=True)
+class ManifestDiff:
+    """Deterministic diff between two calibration manifests.
+
+    Facts only, by design: threshold and CI deltas, route additions and
+    removals, prompt / identity / score-contract differences, manifest
+    hashes, and — when a shared reference-score set is supplied — the
+    number of decisions that flip between the two thresholds under the
+    strict operator. NO statistical claims: overlapping or non-overlapping
+    bootstrap CIs establish nothing about "recalibration noise" or
+    operational distinguishability, so this diff makes neither claim.
+    Operational impact needs fresh paired validation, not a CI comparison.
+    """
+
+    old_sha256: str
+    new_sha256: str
+    comparable: bool
+    """False when a change breaks apples-to-apples threshold comparison
+    (score semantics, decision scope, estimator, target PFA, route set,
+    prompt, or scorer identity changed) — the diff still reports every
+    fact; the flag says the threshold delta is not a like-for-like
+    number."""
+    comparability_reasons: list[str] = field(default_factory=list)
+    routes: list[RouteDiff] = field(default_factory=list)
+    decision_flips: dict[str, int] | None = None
+    """Per-route count of reference cases whose decision flips between
+    the two thresholds (strict operator); None when no reference scores
+    were supplied."""
+    total_decision_flips: int | None = None
+
+    def summary(self) -> str:
+        """Fixed-width ASCII summary of the deterministic diff."""
+        header = (
+            f"{'route':<20} {'status':<10} {'old':>9} {'new':>9} "
+            f"{'delta':>9}  changed fields"
+        )
+        major = "=" * len(header)
+        lines = [
+            "CFAR Manifest Diff (deterministic)",
+            major,
+            f"old sha256: {self.old_sha256}",
+            f"new sha256: {self.new_sha256}",
+            "comparable: " + ("yes" if self.comparable else "NO"),
+        ]
+        for reason in self.comparability_reasons:
+            lines.append(f"  - {reason}")
+        lines += [major, header, "-" * len(header)]
+        for diff in self.routes:
+            old = "-" if diff.old_threshold is None else f"{diff.old_threshold:.4f}"
+            new = "-" if diff.new_threshold is None else f"{diff.new_threshold:.4f}"
+            delta = (
+                "-" if diff.threshold_delta is None
+                else f"{diff.threshold_delta:+.4f}"
+            )
+            fields = ", ".join(diff.changed_fields) or "-"
+            lines.append(
+                f"{diff.route:<20} {diff.status:<10} {old:>9} {new:>9} "
+                f"{delta:>9}  {fields}"
+            )
+        lines.append(major)
+        if self.decision_flips is not None:
+            flips = ", ".join(
+                f"{route}={count}"
+                for route, count in sorted(self.decision_flips.items())
+            )
+            lines.append(
+                f"decision flips on the reference scores (strict >): "
+                f"{flips} (total {self.total_decision_flips})"
+            )
+        lines.append(
+            "A deterministic artifact diff — no statistical claims. "
+            "Overlapping or non-overlapping CIs establish nothing about "
+            "operational distinguishability; for impact, re-validate on "
+            "fresh paired data."
+        )
+        return "\n".join(lines)
+
+
+def compare_manifests(
+    old: CalibrationManifest,
+    new: CalibrationManifest,
+    *,
+    reference_scores: Mapping[str, ArrayLike] | None = None,
+) -> ManifestDiff:
+    """Diff two calibration manifests — deterministic facts only.
+
+    Reports per-route threshold and CI deltas, route additions/removals,
+    and every changed artifact field (prompt, scorer identity, score
+    semantics, estimator, target PFA, sample counts), plus both manifest
+    hashes. ``comparable=False`` flags that a change breaks
+    apples-to-apples threshold comparison; the facts are still reported.
+
+    When ``reference_scores`` is supplied (a mapping of route name to a
+    score array shared by both thresholds), the diff counts **decision
+    flips**: cases whose strict-``>`` comparison changes between the old
+    and new threshold. Deterministic counting — no statistical language.
+
+    Args:
+        old: the previous manifest.
+        new: the candidate manifest.
+        reference_scores: optional per-route score arrays over the same
+            cases; routes must exist in both manifests.
+
+    Returns:
+        :class:`ManifestDiff`.
+
+    Raises:
+        ValidationError: reference scores for routes absent from either
+            manifest.
+    """
+    import numpy as np
+
+    reasons: list[str] = []
+    if set(old.routes) != set(new.routes):
+        reasons.append(
+            "route set changed: added "
+            f"{sorted(set(new.routes) - set(old.routes))}, removed "
+            f"{sorted(set(old.routes) - set(new.routes))}"
+        )
+    if old.decision_scope != new.decision_scope:
+        reasons.append(
+            f"decision scope changed: {old.decision_scope!r} -> "
+            f"{new.decision_scope!r}"
+        )
+    route_diffs: list[RouteDiff] = []
+    for route in sorted(set(old.routes) | set(new.routes)):
+        old_art = old.routes.get(route)
+        new_art = new.routes.get(route)
+        if old_art is None or new_art is None:
+            route_diffs.append(
+                RouteDiff(
+                    route=route,
+                    status="added" if old_art is None else "removed",
+                    old_threshold=None if old_art is None else old_art.threshold,
+                    new_threshold=None if new_art is None else new_art.threshold,
+                    threshold_delta=None,
+                )
+            )
+            continue
+        changed: list[str] = []
+        if old_art.threshold != new_art.threshold:
+            changed.append("threshold")
+        if (old_art.ci_low, old_art.ci_high) != (new_art.ci_low, new_art.ci_high):
+            changed.append("ci")
+        if old_art.target_pfa != new_art.target_pfa:
+            changed.append("target_pfa")
+            reasons.append(f"route {route!r}: target PFA changed")
+        if old_art.method != new_art.method:
+            changed.append("method")
+            reasons.append(f"route {route!r}: estimator changed")
+        if old_art.n_samples != new_art.n_samples:
+            changed.append("n_samples")
+        if old_art.prompt != new_art.prompt:
+            changed.append("prompt")
+            reasons.append(f"route {route!r}: prompt changed")
+        if old_art.scorer != new_art.scorer:
+            changed.append("scorer")
+            reasons.append(f"route {route!r}: scorer identity changed")
+        if old_art.score_semantics != new_art.score_semantics:
+            changed.append("score_semantics")
+            reasons.append(f"route {route!r}: score semantics changed")
+        route_diffs.append(
+            RouteDiff(
+                route=route,
+                status="changed" if changed else "unchanged",
+                old_threshold=old_art.threshold,
+                new_threshold=new_art.threshold,
+                threshold_delta=new_art.threshold - old_art.threshold,
+                old_ci=(old_art.ci_low, old_art.ci_high),
+                new_ci=(new_art.ci_low, new_art.ci_high),
+                changed_fields=changed,
+            )
+        )
+    flips: dict[str, int] | None = None
+    total_flips: int | None = None
+    if reference_scores is not None:
+        if not isinstance(reference_scores, Mapping) or not reference_scores:
+            raise ValidationError(
+                "reference_scores must be a non-empty mapping of route "
+                "name to score array"
+            )
+        shared = set(old.routes) & set(new.routes)
+        unknown = sorted(set(reference_scores) - shared)
+        if unknown:
+            raise ValidationError(
+                f"reference_scores contains routes absent from one of the "
+                f"manifests: {unknown}"
+            )
+        flips = {}
+        total_flips = 0
+        for route, scores in reference_scores.items():
+            arr = np.asarray(scores, dtype=np.float64)
+            if arr.ndim != 1 or arr.size == 0:
+                raise ValidationError(
+                    f"reference_scores for route {route!r} must be a "
+                    "non-empty 1-D score array"
+                )
+            old_hits = exceeds(arr, old.routes[route].threshold)
+            new_hits = exceeds(arr, new.routes[route].threshold)
+            count = int(np.sum(old_hits != new_hits))
+            flips[route] = count
+            total_flips += count
+    return ManifestDiff(
+        old_sha256=old.canonical_sha256(),
+        new_sha256=new.canonical_sha256(),
+        comparable=not reasons,
+        comparability_reasons=reasons,
+        routes=route_diffs,
+        decision_flips=flips,
+        total_decision_flips=total_flips,
+    )

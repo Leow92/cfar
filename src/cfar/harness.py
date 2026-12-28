@@ -37,6 +37,7 @@ from cfar import __version__
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator
 from cfar.dataset import DatasetRecord, load_dataset, validate_dataset
 from cfar.exceptions import CalibrationError, ValidationError
+from cfar.predicate import exceeds
 
 __all__ = [
     "ScoreFn",
@@ -583,12 +584,12 @@ def paired_recall_test(
     if not isinstance(n_bootstrap, int) or n_bootstrap < 1:
         raise ValidationError(f"n_bootstrap must be a positive integer, got {n_bootstrap!r}")
     hits_a = {
-        route: np.asarray(arr) > float(evidence_a.thresholds[route])
+        route: exceeds(np.asarray(arr), evidence_a.thresholds[route])
         for route, arr in evidence_a.h1_scores.items()
         if arr is not None
     }
     hits_b = {
-        route: np.asarray(arr) > float(evidence_b.thresholds[route])
+        route: exceeds(np.asarray(arr), evidence_b.thresholds[route])
         for route, arr in evidence_b.h1_scores.items()
         if arr is not None
     }

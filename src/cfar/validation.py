@@ -57,6 +57,7 @@ Honesty notes, by design:
 
 from __future__ import annotations
 
+import html as _htmlmod
 import json
 import math
 from collections import Counter
@@ -73,13 +74,17 @@ from cfar import __version__
 from cfar.exceptions import ValidationError
 from cfar.harness import _case_hashes
 from cfar.manifest import CalibrationManifest
+from cfar.predicate import exceeds
 
 __all__ = [
     "PfaPlan",
+    "PowerPlan",
+    "PowerRow",
     "RouteValidation",
     "SystemValidation",
     "ValidationReport",
     "plan_pfa",
+    "plan_power",
     "validate_pfa",
     "validate_system_pfa",
     "validate_system_from_texts",
@@ -279,6 +284,214 @@ def plan_pfa(
     )
 
 
+@dataclass(frozen=True)
+class PowerRow:
+    """Verdict distribution at one candidate true PFA."""
+
+    true_pfa: float
+    p_over_budget: float
+    """P(the validation verdict is ``over_budget``) at this true rate —
+    the detection probability when the rate violates the target."""
+    p_inconclusive: float
+    """P(``inconclusive``) — the verdict that ships a violated budget when
+    read as a pass. This is the number that punishes undersized
+    validation samples."""
+    p_conservative: float
+    """P(``conservative``) — at true rates ABOVE the target this is the
+    false-clean probability: a "certified under budget" verdict on an
+    over-budget threshold. The safety-critical column."""
+
+
+@dataclass(frozen=True)
+class PowerPlan:
+    """Verdict-distribution plan for a held-out validation run.
+
+    :func:`plan_pfa` sizes certification; this sizes **detection**. The
+    asymmetry is the point: certifying a 5% target at zero exceedances
+    takes 72 cases, but catching a true 8% rate as ``over_budget`` takes
+    ~1,000 — a team that sizes validation for certification alone will
+    ship a violated budget under an ``inconclusive`` verdict and read it
+    as a pass.
+    """
+
+    target_pfa: float
+    n: int
+    confidence: float
+    convention: str
+    """The verdict rule this plan describes: cfar's two-sided
+    Clopper-Pearson verdicts. A one-sided rule would give different
+    (higher) detection probabilities, but cfar does not produce those
+    verdicts — planning power for a verdict that never occurs would be a
+    false certification, so this planner is two-sided only."""
+    over_budget_from: int
+    """Smallest exceedance count that yields ``over_budget``."""
+    conservative_to: int
+    """Largest exceedance count that yields ``conservative``."""
+    rows: list[PowerRow] = field(default_factory=list)
+
+    def summary(self) -> str:
+        """Fixed-width ASCII summary of the verdict distribution."""
+        header = (
+            f"{'true PFA':>10} {'P(over)':>9} {'P(inconcl)':>11} "
+            f"{'P(cons)':>9}"
+        )
+        major = "=" * len(header)
+        lines = [
+            "CFAR Verdict Power Planning",
+            major,
+            f"target PFA: {self.target_pfa:g}   n: {self.n}   "
+            f"confidence: {self.confidence:g}",
+            f"verdict rule: {self.convention}",
+            (
+                f"over_budget from {self.over_budget_from} exceedance(s); "
+                f"conservative through {self.conservative_to}"
+            ),
+            major,
+            header,
+            "-" * len(header),
+        ]
+        for row in self.rows:
+            lines.append(
+                f"{row.true_pfa:>10.4f} {row.p_over_budget:>9.2%} "
+                f"{row.p_inconclusive:>11.2%} {row.p_conservative:>9.2%}"
+            )
+        lines.append(major)
+        above = [r for r in self.rows if r.true_pfa > self.target_pfa]
+        below = [r for r in self.rows if r.true_pfa <= self.target_pfa]
+        if below:
+            worst_false_over = max(r.p_over_budget for r in below)
+            lines.append(
+                "at/below target: worst false over_budget probability "
+                f"{worst_false_over:.2%} (the verdict machinery's own "
+                "false-alarm rate)."
+            )
+        if above:
+            worst_false_clean = max(r.p_conservative for r in above)
+            lines.append(
+                "above target: worst false-conservative probability "
+                f"{worst_false_clean:.2%} — a 'certified under budget' "
+                "verdict on an over-budget threshold. The safety-critical "
+                "column."
+            )
+        lines.append(
+            "Assumes independent units and a threshold fixed independently "
+            "of the evaluation scores; clustered queries need cluster-level "
+            "units (declare them), and P(inconclusive) is not a pass."
+        )
+        return "\n".join(lines)
+
+
+def plan_power(
+    target_pfa: float,
+    n: int,
+    *,
+    rates: Sequence[float] | None = None,
+    confidence: float = 0.95,
+) -> PowerPlan:
+    """Plan the verdict distribution of a held-out validation run.
+
+    For every candidate true PFA, reports the exact probability of each
+    verdict (``over_budget`` / ``inconclusive`` / ``conservative``) under
+    cfar's two-sided Clopper-Pearson verdict rule — computed exactly from
+    the binomial distribution, no simulation. The verdict boundaries are
+    part of the plan: ``over_budget`` from :attr:`PowerPlan.over_budget_from`
+    exceedances, ``conservative`` through :attr:`PowerPlan.conservative_to`.
+
+    Defaults include below-target and at-target rates (exposing false
+    ``over_budget`` verdicts — the verdict machinery's own false-alarm
+    rate) and above-target rates (exposing false ``conservative`` verdicts
+    — a clean certificate on an over-budget threshold, the
+    safety-critical direction).
+
+    Args:
+        target_pfa: the false-alarm budget the validation will certify,
+            in ``(0, 1)``.
+        n: the planned held-out sample size (independent units).
+        rates: candidate true PFAs; default grid spans half the target to
+            twice the target.
+        confidence: confidence level of the CP verdict rule (default 0.95).
+
+    Returns:
+        :class:`PowerPlan`.
+
+    Raises:
+        ValidationError: invalid target, n, confidence, or rates.
+    """
+    if not isinstance(target_pfa, (int, float)) or not (
+        0.0 < float(target_pfa) < 1.0
+    ):
+        raise ValidationError(f"target_pfa must lie in (0, 1), got {target_pfa!r}")
+    if not isinstance(n, int) or n < 1:
+        raise ValidationError(f"n must be a positive integer, got {n!r}")
+    if not isinstance(confidence, (int, float)) or not (
+        0.0 < float(confidence) < 1.0
+    ):
+        raise ValidationError(f"confidence must lie in (0, 1), got {confidence!r}")
+    target = float(target_pfa)
+    conf = float(confidence)
+    alpha = 1.0 - conf
+    if rates is None:
+        rates = [
+            target / 2.0,
+            0.75 * target,
+            target,
+            1.5 * target,
+            2.0 * target,
+        ]
+    else:
+        if not isinstance(rates, Sequence) or isinstance(rates, (str, bytes)):
+            raise ValidationError("rates must be a sequence of candidate true PFAs")
+        for value in rates:
+            if not isinstance(value, (int, float)) or not (0.0 < float(value) < 1.0):
+                raise ValidationError(
+                    f"every candidate rate must lie in (0, 1), got {value!r}"
+                )
+        rates = [float(value) for value in rates]
+    # verdict boundaries under the two-sided CP rule (the only verdict
+    # cfar produces — a one-sided rule would give different numbers and
+    # is deliberately not planned for here)
+    over_from = n + 1
+    for k in range(n + 1):
+        lo = 0.0 if k == 0 else float(stats.beta.ppf(alpha / 2.0, k, n - k + 1))
+        if lo > target:
+            over_from = k
+            break
+    cons_to = -1
+    for k in range(n, -1, -1):
+        hi = 1.0 if k == n else float(
+            stats.beta.ppf(1.0 - alpha / 2.0, k + 1, n - k)
+        )
+        if hi < target:
+            cons_to = k
+            break
+    rows: list[PowerRow] = []
+    for rate in rates:
+        p_over = float(stats.binom.sf(over_from - 1, n, rate))
+        p_cons = float(stats.binom.cdf(cons_to, n, rate))
+        rows.append(
+            PowerRow(
+                true_pfa=rate,
+                p_over_budget=p_over,
+                p_inconclusive=1.0 - p_over - p_cons,
+                p_conservative=p_cons,
+            )
+        )
+    convention = (
+        f"two-sided {conf:.0%} Clopper-Pearson verdicts (cfar's verdict "
+        "rule; over_budget when the CP lower limit exceeds the target, "
+        "conservative when the CP upper limit is below it)"
+    )
+    return PowerPlan(
+        target_pfa=target,
+        n=n,
+        confidence=conf,
+        convention=convention,
+        over_budget_from=int(over_from),
+        conservative_to=int(cons_to),
+        rows=rows,
+    )
+
+
 def _validate_heldout(scores: ArrayLike, route: str, n_min: int = _MIN_HELDOUT) -> np.ndarray:
     try:
         arr = np.array(scores, dtype=np.float64)
@@ -417,6 +630,50 @@ def _check_identity(
             f"calibration identity: {mismatches}"
         )
     return True, unverified
+
+
+_VAL_HTML_HEAD = (
+    "<!DOCTYPE html>\n<html lang='en'>\n<head>\n"
+    "<meta charset='utf-8'>\n"
+    "<meta name='viewport' content='width=device-width, initial-scale=1'>\n"
+    "<title>CFAR Validation Report</title>\n"
+    "<style>\n"
+    ":root { color-scheme: light; }\n"
+    "* { box-sizing: border-box; }\n"
+    "body { margin: 0; padding: 2.5rem 1.25rem; background: #f1f5f9; color: #0f172a; "
+    "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }\n"
+    "main { max-width: 60rem; margin: 0 auto; }\n"
+    "h1 { font-size: 1.45rem; margin: 0 0 0.3rem; }\n"
+    "p.meta { color: #64748b; font-size: 0.85rem; margin: 0 0 1.4rem; }\n"
+    "table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e8f0; "
+    "border-radius: 8px; overflow: hidden; font-size: 0.88rem; font-variant-numeric: tabular-nums; }\n"
+    "th { text-align: left; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; "
+    "color: #64748b; background: #f8fafc; padding: 0.55rem 0.75rem; border-bottom: 1px solid #e2e8f0; }\n"
+    "td { padding: 0.55rem 0.75rem; border-bottom: 1px solid #f1f5f9; }\n"
+    "tr:last-child td { border-bottom: none; }\n"
+    ".banner { padding: 0.7rem 0.9rem; border-radius: 8px; font-size: 0.86rem; "
+    "font-weight: 600; margin: 0.5rem 0; }\n"
+    ".banner.red { border-left: 4px solid #dc2626; background: #fef2f2; color: #991b1b; }\n"
+    ".banner.amber { border-left: 4px solid #f59e0b; background: #fffbeb; color: #92400e; }\n"
+    ".sha { font-size: 0.72rem; word-break: break-all; color: #64748b; "
+    "background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; "
+    "padding: 0.6rem 0.75rem; margin: 0.8rem 0; font-family: ui-monospace, monospace; }\n"
+    ".v-over { color: #b91c1c; font-weight: 600; }\n"
+    ".v-cons { color: #15803d; font-weight: 600; }\n"
+    ".v-inconcl { color: #b45309; font-weight: 600; }\n"
+    "footer { color: #64748b; font-size: 0.78rem; margin: 1.6rem 0 0; line-height: 1.5; }\n"
+    "</style>\n</head>\n<body>\n<main>\n"
+)
+
+
+def _verdict_cell(verdict: str) -> str:
+    esc = _htmlmod.escape
+    cls = {
+        "over_budget": "v-over",
+        "conservative": "v-cons",
+        "inconclusive": "v-inconcl",
+    }.get(verdict, "v-inconcl")
+    return f"<td class='{cls}'>{esc(verdict)}</td>"
 
 
 @dataclass(frozen=True)
@@ -577,6 +834,80 @@ class ValidationReport:
         target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
         return target
 
+    def export_report(self, path: str | Path) -> Path:
+        """Write a self-contained HTML validation report.
+
+        A validation report, not a certificate: prominent
+        INCONCLUSIVE / CONTAMINATED / IDENTITY UNVERIFIED states say what
+        the evidence does not establish. All caller-supplied strings are
+        escaped; raw texts and prompts are never included. No external
+        resources.
+        """
+        esc = _htmlmod.escape
+        parts: list[str] = [
+            _VAL_HTML_HEAD,
+            "<h1>CFAR Held-out Validation Report</h1>",
+            f"<p class='meta'>cfar v{esc(self.cfar_version)} &middot; "
+            f"{esc(self.created_at)}</p>",
+        ]
+        if self.contaminated is True:
+            parts.append(
+                "<div class='banner red'>CONTAMINATED &mdash; held-out data "
+                "overlaps the calibration split; verdicts are descriptive "
+                "only.</div>"
+            )
+        if not self.identity_checked:
+            parts.append(
+                "<div class='banner amber'>IDENTITY UNVERIFIED &mdash; the "
+                "scorer identity was not verified against the manifest; "
+                "these limits describe an unverified deployment.</div>"
+            )
+        if any(a.verdict == "inconclusive" for a in self.routes.values()):
+            parts.append(
+                "<div class='banner amber'>INCONCLUSIVE &mdash; at least one "
+                "route's limits straddle the target: non-rejection is not "
+                "validation.</div>"
+            )
+        parts.append(
+            f"<div class='sha'>manifest sha256: {esc(self.manifest_sha256)}</div>"
+        )
+        parts.append(
+            "<table><tr><th>route</th><th>n</th><th>exceed</th>"
+            "<th>realized PFA</th><th>CP 95%</th><th>verdict</th></tr>"
+        )
+        for artifact in self.routes.values():
+            cp = f"[{artifact.cp_low:.4f}, {artifact.cp_high:.4f}]"
+            parts.append(
+                f"<tr><td>{esc(artifact.route)}</td>"
+                f"<td>{artifact.n_heldout}</td>"
+                f"<td>{artifact.n_exceedances}</td>"
+                f"<td>{artifact.realized_pfa:.4f}</td><td>{cp}</td>"
+                + _verdict_cell(artifact.verdict)
+                + "</tr>"
+            )
+            if artifact.h1_recall is not None:
+                rcp = f"[{artifact.recall_cp_low:.4f}, {artifact.recall_cp_high:.4f}]"
+                parts.append(
+                    f"<tr><td>&nbsp;&nbsp;H1 recall</td>"
+                    f"<td>{artifact.h1_n}</td><td></td>"
+                    f"<td>{artifact.h1_recall:.4f}</td><td>{rcp}</td>"
+                    "<td></td></tr>"
+                )
+        parts.append("</table>")
+        parts.append(
+            "<footer>A validation report, not a certificate. Verdicts are "
+            "per-route exact 95% Clopper-Pearson checks; "
+            "<span class='v-inconcl'>inconclusive</span> is not validation, "
+            "and there is no global 'validated' claim. Self-contained, no "
+            "external resources.</footer>"
+        )
+        parts.append("</main>\n</body>\n</html>\n")
+        target = Path(path)
+        if target.parent and not target.parent.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(parts), encoding="utf-8")
+        return target
+
     @classmethod
     def load(cls, path: str | Path) -> "ValidationReport":
         """Load a validation report from a JSON file."""
@@ -659,7 +990,7 @@ def _validate_routes(
         threshold = float(artifact.threshold)
         target = float(artifact.target_pfa)
         n = int(scores.size)
-        k = int(np.sum(scores > threshold))
+        k = int(np.sum(exceeds(scores, threshold)))
         realized = k / n
         cp_low, cp_high = _clopper_pearson(k, n)
         pvalue = float(stats.binomtest(k, n, target).pvalue)
@@ -670,7 +1001,7 @@ def _validate_routes(
         if heldout_h1 is not None and route in heldout_h1:
             h1_scores = heldout_h1[route]
             h1_n = int(h1_scores.size)
-            hits = int(np.sum(h1_scores > threshold))
+            hits = int(np.sum(exceeds(h1_scores, threshold)))
             recall = hits / h1_n
             r_lo, r_hi = _clopper_pearson(hits, h1_n)
         routes[route] = RouteValidation(
@@ -1171,6 +1502,75 @@ class SystemValidation:
         target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
         return target
 
+    def export_report(self, path: str | Path) -> Path:
+        """Write a self-contained HTML system-level validation report.
+
+        Same honesty rules as the per-route report: prominent
+        CONTAMINATED / IDENTITY UNVERIFIED / INCONCLUSIVE states, escaped
+        caller-supplied strings, no raw texts or prompts, no external
+        resources.
+        """
+        esc = _htmlmod.escape
+        parts: list[str] = [
+            _VAL_HTML_HEAD,
+            "<h1>CFAR System-level Validation Report</h1>",
+            f"<p class='meta'>cfar v{esc(self.cfar_version)} &middot; "
+            f"{esc(self.created_at)} &middot; unit: {esc(self.unit)}</p>",
+        ]
+        if self.contaminated is True:
+            parts.append(
+                "<div class='banner red'>CONTAMINATED &mdash; held-out data "
+                "overlaps the calibration split; verdicts are descriptive "
+                "only.</div>"
+            )
+        if not self.identity_checked:
+            parts.append(
+                "<div class='banner amber'>IDENTITY UNVERIFIED &mdash; the "
+                "scorer identity was not verified against the manifest.</div>"
+            )
+        if self.verdict == "inconclusive":
+            parts.append(
+                "<div class='banner amber'>INCONCLUSIVE &mdash; the joint "
+                "limits straddle the system target: non-rejection is not "
+                "validation.</div>"
+            )
+        parts.append(
+            f"<div class='sha'>manifest sha256: {esc(self.manifest_sha256)}</div>"
+        )
+        cp = f"[{self.cp_low:.4f}, {self.cp_high:.4f}]"
+        parts.append(
+            "<table><tr><th>any-route exceedances</th><th>units</th>"
+            "<th>realized</th><th>CP 95%</th><th>verdict</th></tr>"
+            f"<tr><td>{self.n_exceedances}</td><td>{self.n_units}</td>"
+            f"<td>{self.realized_system_pfa:.4f}</td><td>{cp}</td>"
+            + _verdict_cell(self.verdict)
+            + "</tr></table>"
+        )
+        budget_note = (
+            "per-route targets sum ABOVE the system target: per-route "
+            "calibration alone does not deliver this budget"
+            if self.target_system_pfa < self.union_bound_budget
+            else "the union bound covers the system target"
+        )
+        parts.append(
+            f"<p class='meta'>system target {self.target_system_pfa:g} &middot; "
+            f"union-bound budget {self.union_bound_budget:g} &mdash; "
+            f"{esc(budget_note)}.</p>"
+        )
+        parts.append(
+            "<footer>A validation report, not a certificate. The any-route "
+            "event is a single per-unit binomial: exact limits, no "
+            "cross-route independence assumption. "
+            "<span class='v-inconcl'>inconclusive</span> is not validation. "
+            "Self-contained, no external resources.</footer>"
+        )
+        parts.append("</main>\n</body>\n</html>\n")
+        target = Path(path)
+        if target.parent and not target.parent.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(parts), encoding="utf-8")
+        return target
+
     @classmethod
     def load(cls, path: str | Path) -> "SystemValidation":
         """Load a system validation report from a JSON file."""
@@ -1263,7 +1663,7 @@ def _system_validation_core(
     any_event = np.zeros(n, dtype=bool)
     per_route: dict[str, int] = {}
     for route, scores in heldout.items():
-        hits = scores > thresholds[route]
+        hits = exceeds(scores, thresholds[route])
         per_route[route] = int(hits.sum())
         any_event |= hits
     if cluster_ids is None:

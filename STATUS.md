@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-23** · Package version: **0.6.0** · Overall status: **calibration, held-out + system-level validation, explicit multi-route decisions, planning, and paired comparison implemented and tested (289 tests green); validator validated by exact enumeration — see Verification**
+> Last updated: **2026-12-28** · Package version: **0.7.0** · Overall status: **calibration, held-out + system-level validation, explicit multi-route decisions, planning, paired comparison, the strict operator, fixed-rule validation, power planning, manifest diffing, and HTML validation reports implemented and tested (356 tests green) — see Verification**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,10 +10,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.6.0 |
+| Version | 0.7.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **289 / 289 passing** (`pytest -v`, ~12 s) |
+| Test suite | **356 / 356 passing** (`pytest -v`, ~12 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -27,17 +27,19 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 |---|---|---|
 | `src/cfar/exceptions.py` | done | `CFARError`, `ValidationError`, `CalibrationError` |
 | `src/cfar/adapters.py` | done | `from_logits`, `from_cosine`, `from_logprobs` — bounded `[0,1]` float64, NaN-rejecting |
+| `src/cfar/predicate.py` | done | `exceeds(score, threshold)` — the one strict operator (`score > γ`); scalar and ndarray paths; every comparison in cfar goes through it (0.7.0) |
 | `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `PairedRecallTest` + `paired_recall_test` (exact McNemar on discordant units, cluster-aware via `cluster_ids=`, paired bootstrap CI on the recall difference; `ScorerComparison.paired_recall()` convenience), `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget — macro and pooled micro recall, Wilson CI on micro; uncalibratable candidates recorded as `ScorerFailure` instead of aborting), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt + scorer identity recorded per route) |
 | `src/cfar/dataset.py` | done | `DatasetRecord` (frozen dataclass), `validate_dataset`, `load_dataset` — dependency-free `{"case", "label"}` schema validation |
 | `src/cfar/estimators.py` | done | `estimate_threshold` + `EstimationResult`; `empirical`, `beta_montecarlo`, `evt_montecarlo` (default); PWM GPD bootstrap CI; `reference_pfa` (renamed from `simulated_pfa`, alias kept); explicit empirical fallback for thin tails; the 0.80-quantile tail fallback is recorded (`requested_tail_fraction`, `actual_tail_fraction`, `tail_fallback_used`) and never silent; `tail_extrapolated` means the target quantile lies in the modeled tail (Beta: beyond the sample), `model_based` records model usage separately |
-| `src/cfar/decision.py` | done | `RouteDecision` + `decide_route` (explicit multi-route decision states: `correct_accept` / `wrong_accept` / `accept` / `abstain_zero` / `abstain_multiple` / `uncalibrated_route` / `invalid_identity`; policies `exactly_one` default, `top_one` with tie-abstain), `DecisionReport` + `summarize_decisions` (coverage, accepted precision, wrong-acceptance, abstention, conflict, zero-activation rates; graded metrics withheld for ungraded batches) |
-| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes); `RuntimeGate.decide()` (explicit decision taxonomy, configurable policy, `identity_verified=` flag); `score_semantics` per route + `decision_scope` on the manifest (score contract recorded, legacy manifests default `None`) |
+| `src/cfar/decision.py` | done | `RouteDecision` + `decide_route` (explicit multi-route decision states: `correct_accept` / `wrong_accept` / `accept` / `abstain_zero` / `abstain_multiple` / `uncalibrated_route` / `invalid_identity`; policies `exactly_one` default, `top_one` with tie-abstain), `DecisionReport` + `summarize_decisions` (coverage, accepted precision, wrong-acceptance, abstention, conflict, zero-activation rates; graded metrics withheld for ungraded batches); `RouteDecision.to_dict()` / `DecisionReport.to_dict()` (JSON-ready decision-log halves) |
+| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes); `RuntimeGate.decide()` (explicit decision taxonomy, configurable policy, `identity_verified=` flag); `score_semantics` per route + `decision_scope` on the manifest (score contract recorded, legacy manifests default `None`); `RuntimeGate.exceeds(route, score)` (validates route + score, strict `>`); `compare_manifests` + `RouteDiff` / `ManifestDiff` (deterministic artifact diff — threshold/CI deltas, route adds/removes, changed fields, `comparable=False` reasons, decision flips on `reference_scores=`; no statistical claims) |
 | `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report; prompt hashed by default — full 64-char digest — raw prompt opt-in via `include_prompt=True`); `scorer_identity=` recorded per route with automatic, conflict-checked `prompt_sha256`; mandatory advisory when the tail fallback engages |
 | `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein against the stored raw H0 sample; legacy fingerprint-only manifests report distances only — `ks_pvalue is None`, no alarm) |
-| `src/cfar/validation.py` | done | `validate_pfa` / `validate_from_texts` / `validate_from_dataset` — held-out PFA with exact Clopper-Pearson 95% limits and verdicts (`over_budget` / `conservative` / `inconclusive`; no global "validated" claim); split protection (multiset full-SHA-256 case-hash overlap refusal, order-invariant identical-sample detection at the scores level, `contaminated=None` when uncheckable); identity binding (manifest canonical SHA-256, recorded identity + prompt hash verified when supplied); `ValidationReport` JSON save/load; `plan_pfa` (sample-size planning, one/two-sided convention stamped on every output); `validate_system_pfa` / `validate_system_from_texts` (joint any-rate event as a single per-unit binomial, union-bound budget reported, cluster units via `cluster_ids=`); `SystemValidation` JSON save/load |
+| `src/cfar/validation.py` | done | `validate_pfa` / `validate_from_texts` / `validate_from_dataset` — held-out PFA with exact Clopper-Pearson 95% limits and verdicts (`over_budget` / `conservative` / `inconclusive`; no global "validated" claim); split protection (multiset full-SHA-256 case-hash overlap refusal, order-invariant identical-sample detection at the scores level, `contaminated=None` when uncheckable); identity binding (manifest canonical SHA-256, recorded identity + prompt hash verified when supplied); `ValidationReport` JSON save/load; `plan_pfa` (sample-size planning, one/two-sided convention stamped on every output); `validate_system_pfa` / `validate_system_from_texts` (joint any-rate event as a single per-unit binomial, union-bound budget reported, cluster units via `cluster_ids=`); `SystemValidation` JSON save/load; `plan_power` (whole verdict distribution at candidate true PFAs under the two-sided CP convention, false-conservative surfaced as safety-critical); `export_report()` on `ValidationReport` / `SystemValidation` (self-contained HTML, CONTAMINATED / IDENTITY UNVERIFIED / INCONCLUSIVE banners, full 64-char manifest sha, escaped caller strings) |
+| `src/cfar/fixedrule.py` | done | `validate_fixed_rule` (realized false-alarm + catch rates with exact CP limits on a fixed binary rule; optional `target_pfa=` verdict taxonomy; abstentions/empty denominators refuse with teaching errors; cluster any-aggregation; `rule_identity` / `data_hashes` recorded), `paired_fixed_rules` (two separate exact McNemar tests — benign and signal units — plus bootstrap CIs on the rate differences; zero discordants → `p=None`); both reports `summary()` / `to_dict()` / `save()` / `load()` (0.7.0) |
 | `src/cfar/__main__.py` | done | `python -m cfar --help` / `--version` — terminal usage map (three entry levels) for humans and AI agents |
 | `src/cfar/__init__.py` | done | Public API re-exports, `__version__` |
-| `tests/` (9 files) | done | 289 tests: adapters, estimators, calibrator/gate, decision, monitor, harness, dataset, validation |
+| `tests/` (14 files) | done | 356 tests: adapters, estimators, calibrator/gate, decision, monitor, harness, dataset, validation, predicate, fixedrule, diff, skill |
 | `examples/` (8 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); `email_bills.py` — zero-dependency end-to-end walkthrough; bank orchestrator suite — `bank_orchestrator.py` (multi-tool routing, Jinja2 prompt, near-miss negatives, drift), `bank_orchestrator_models.py` (real-model comparison: d3-edge vs mistral-small-latest vs keyword), `bank_three_levels.py` (same task at all three entry levels, verifies identical gammas) |
 | `pyproject.toml` | done | Metadata, deps, `pythonpath=["src"]` for pytest |
 | `README.md` | done | Usage-first README: three entry levels (raw scores / texts + scorer / labeled dataset) with the naming rule, quickstart, harness/dataset/schema/estimator references, scorer-channel quality table, PRD material (why / non-goals) demoted to reference sections |
@@ -140,6 +142,43 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 - [x] Cluster-aware: `cluster_ids=` (per route, aligned with that route's H1 cases) makes the unit the cluster (recalled when any of its cases fires); case-level exact tests on declared clusters are refused; coverage and length validated
 - [x] `ScorerComparison.paired_recall()` — the decisive test between the two best candidates, named from the ranking; unpaired evidences (different routes or sizes) refuse
 
+### Strict operator (0.7.0)
+- [x] `cfar.predicate.exceeds(score, threshold)` — the one comparison operator; scalar and ndarray paths; equality is not exceedance
+- [x] All 13 comparison sites refactored onto it: calibrator H1 recall, estimator reference PFAs (4), harness paired-recall hit vectors (2), validation exceedance counts (3), manifest gate + diff, decision
+- [x] `RuntimeGate.exceeds(route, score)` — validates route name + score (numeric, bounded) before comparing; unknown route / non-numeric / out-of-range refuse
+- [x] Cross-path consistency pinned by tests: `evaluate()`, `decide()`, and validation agree with `exceeds` on threshold-adjacent scores (`np.nextafter`)
+- [x] Migration note in the module docstring and README: historical `>=` counts are not comparable with strict-`>` counts
+
+### Fixed-rule validation (0.7.0)
+- [x] `validate_fixed_rule(predictions, gold, *, target_pfa=, cluster_ids=, rule_identity=, data_hashes=)` — realized false-alarm and catch rates with exact CP limits; `target_pfa=` optional (given → the standard verdict taxonomy; omitted → intervals only, no pass/fail language)
+- [x] Refusals teach: non-binary outcomes (abstentions, `-1`, `"unknown"`) refuse with the fix in the error; empty benign or signal denominators refuse ("a rate over nothing is misleading, not zero")
+- [x] Cluster units: any-aggregation (a cluster fires when any case fired; mixed clusters are signal units), same philosophy as system validation
+- [x] `rule_identity` / `data_hashes` recorded verbatim — the report says WHAT was measured on WHICH data
+- [x] `paired_fixed_rules(a, b, gold, ...)` — two separate exact McNemar tests (benign units: false-alarm changes; signal units: catch changes); pooled discordants deliberately not run (they conflate FAR and catch changes); zero discordants → `p=None` ("nothing to test", not equality); bootstrap CIs on both rate differences
+- [x] Multi-route fixed rules deferred (v1 is binary rules; recorded in the backlog)
+
+### Power planning (0.7.0)
+- [x] `plan_power(target_pfa, n, *, rates=, confidence=0.95)` — the whole verdict distribution (`over_budget` / `inconclusive` / `conservative`) at each candidate true PFA, under the two-sided CP convention the verdicts use; there are no one-sided verdicts in cfar, so there is no one-sided power to plan
+- [x] Boundaries from `stats.beta.ppf` (over_budget from k≥33, conservative through k≤13 at n=450, target 5%); probabilities via `binom.sf` / `binom.cdf`; anchors pinned by tests (72.3290% detection of true 8% at n=450; 96.7693% at n=1000; false over_budget at true=target ≈1.95%)
+- [x] False-conservative surfaced in the summary as the safety-critical column — the probability of certifying an over-budget rule as under budget
+- [x] Default rate grid spans the target (`[target/2, 0.75·target, target, 1.5·target, 2·target]`); custom `rates=` validated
+
+### Manifest diffing (0.7.0)
+- [x] `compare_manifests(old, new, *, reference_scores=)` — deterministic facts only: per-route threshold/CI deltas, route adds/removes, changed fields (prompt, scorer, score_semantics, method, target_pfa, n_samples), both manifest hashes
+- [x] `comparable=False` + reasons when score semantics / decision scope / estimator / target PFA / route set / prompt / scorer identity change — the facts are still reported; the flag says the threshold delta is not like-for-like
+- [x] `reference_scores=` → decision-flip counting under the strict operator (manual-verification tests); unknown routes refuse
+- [x] NO statistical claims: the CI-overlap interpretation was rejected — overlapping or non-overlapping bootstrap CIs establish nothing about "recalibration noise" or distinguishability; the summary says so
+
+### HTML validation reports (0.7.0)
+- [x] `ValidationReport.export_report(path)` / `SystemValidation.export_report(path)` — self-contained HTML (no external resources, no scripts), full 64-char manifest sha, per-route verdict table
+- [x] Prominent banners: CONTAMINATED (red), IDENTITY UNVERIFIED (amber), INCONCLUSIVE (amber) — each honesty state is visible at a glance
+- [x] All caller-supplied strings HTML-escaped (pinned by a `<script>`-injection test); raw texts and prompts never included; footer: "A validation report, not a certificate"
+
+### Decision logging (0.7.0)
+- [x] `RouteDecision.to_dict()` — state, accepted_route, triggered_routes (list), policy, true_route; JSON-ready
+- [x] `DecisionReport.to_dict()` — n, graded, counts, all six rates; JSON-ready
+- [x] README documents the full JSONL record pattern: schema + cfar versions, manifest SHA-256, pseudonymous case id, scores, identity result, fail-open reason
+
 ### Score contract (0.6.0)
 - [x] `calibrate(..., score_semantics=)` — per-route string or mapping (e.g. `"normalized_choice"`, `"raw_logodds"`, `"cosine"`); recorded on `RouteArtifact`, round-tripped, legacy manifests default `None`; thresholds are not transferable across semantics
 - [x] `calibrate(..., decision_scope=)` — manifest-level decision object (e.g. `"first_action_original_query"`); stateful reuse requires a state-aware scorer and recalibration
@@ -151,7 +190,12 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **289 passed, 0 failed, 0 warnings** (~12 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **356 passed, 0 failed, 0 warnings** (~12 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| Strict operator (0.7.0) | 13 sites refactored onto `cfar.predicate.exceeds`; `gate.exceeds()` threshold semantics pinned via `np.nextafter` (a score one ULP above γ fires, γ itself does not); `evaluate()` / `decide()` / validation agree cross-path; the atom edge case (repeated scores at the threshold) counted by hand |
+| Fixed rules (0.7.0) | hand-counted batch (2 false alarms, 3 caught) matches CP limits vs `scipy.stats.beta`; target → verdict, no-target → intervals-only language; abstention and empty-denominator refusals; cluster aggregation verified manually; paired rules: benign/signal McNemar run separately, identical rules → `p=None` "nothing to test" |
+| Power planning (0.7.0) | `plan_power(0.05, 450)`: over_budget from 33 exceedances, conservative through 13 (matches `plan_pfa`'s two-sided bounds); true 8% detected 72.3290% at n=450 / 96.7693% at n=1000; false over_budget at true=target 1.95%; rows sum to 1 (direct-summation cross-check); false-conservative surfaced as safety-critical |
+| Manifest diff (0.7.0) | threshold/CI deltas and changed fields verified against hand-built manifests; decision flips match manual `np.sum((ref > old) != (ref > new))` including the strict-operator edge (a score AT a threshold never flips); prompt/route-set/scope/estimator/semantics changes each flag `comparable=False` with the reason; unknown reference route refuses |
+| HTML reports (0.7.0) | self-contained (no http/src/href/script), full 64-char sha present, all three banners appear exactly when their state holds, clean report shows none, `<script>alert(1)</script>` as a route name is escaped, system report carries the union-bound note |
 | Planning anchors (0.6.0) | `plan_pfa(0.05)`: two-sided min n = 72, one-sided 59; at n=450 max exceedances 13 (upper 4.8894%) two-sided / 14 (4.8210%) one-sided — all reproduce `scipy.stats.beta.ppf` exactly and the two-sided bound equals `_clopper_pearson(13, 450)[1]`, i.e. the same limit the verdicts use |
 | Decision taxonomy (0.6.0) | all seven states exercised: graded/ungraded accepts, both abstentions, both policies (incl. tie-at-top abstention), unknown/unscored/invalid routes → `uncalibrated_route`, `identity_verified=False` → `invalid_identity`; joint metrics verified by hand-counted batches |
 | System validation (0.6.0) | any-route counts match manual computation; cluster aggregation (50 clusters of 4) matches per-cluster any-event; union bound equals the sum of per-route targets; identical-sample refusal + `allow_overlap=True` contamination; hash-union refusal on a reused calibration text; identity mismatch refuses |
@@ -204,12 +248,25 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 - [ ] Example demos label routes by dataset provenance (heuristic ground truth, not per-query human annotation)
 - [ ] KB-route decision model in the demos is weak (embedding similarity to a single description); needs a stronger router (few-shot LLM, better descriptions, or a trained head) — cfar's audit quantifies the gap rather than hiding it
 - [ ] Cluster-aware inference is unit-redefinition only: cfar aggregates to a declared cluster unit and runs exact CP there; it does not detect clusters itself, and asymptotic cluster-robust variance methods are deliberately out of scope (exact finite-sample philosophy)
-- [ ] `decide()` states are runtime objects, not a persisted decision log — persist `RouteDecision` outputs yourself if you need an audit trail of production dispatches
+- [ ] `to_dict()` covers the decision half of the log record; the full JSONL record (schema/cfar versions, manifest SHA, case id, identity result, fail-open reason) is the caller's job — the README documents the pattern (0.7.0)
+- [ ] Multi-route fixed rules: `validate_fixed_rule` is binary v1; a rule that fires per route (with route-specific false-alarm rates) is deferred (reviewer amendment, 0.7.0)
 - [ ] Possible future work: ruff/mypy config, trusted publishing (PyPI), project-scoped API token
 
 ---
 
 ## Changelog
+
+### 0.7.0 — 2026-12-28
+The operations release: the strict operator, fixed rules, power planning, manifest diffing, and honest HTML reports. Scope converged with an external reviewer over a contested scope document; all amendments accepted (certification language narrowed out of `validate_fixed_rule`, `passes()` renamed `exceeds()`, `compare_manifests` cut to deterministic facts — the CI-overlap interpretation was rejected as an overclaim cfar scrubbed in 0.4.0 — and the docs gained the CI-regression policy, the fail-policy matrix, and the H0/H1 labeling doctrine).
+
+- **`cfar.predicate.exceeds` — the one strict operator.** cfar calibrates `P(score > γ | H0)`; every comparison now goes through a single function (13 sites refactored: calibrator, estimators, harness, validation, manifest, decision). `score == threshold` is not exceedance. `RuntimeGate.exceeds(route, score)` validates before comparing. Migration note: historical `>=` counts are not comparable with strict-`>` counts.
+- **`validate_fixed_rule` / `paired_fixed_rules`** — measurement for rules you did not calibrate (keyword filters, blocklists, LLM JSON-verdict routers): realized false-alarm + catch rates with exact CP limits, optional verdict taxonomy, cluster any-aggregation, `rule_identity` + `data_hashes` recorded. Abstentions and empty denominators refuse with teaching errors. Paired comparison runs McNemar separately within benign and signal units — pooled discordants conflate FAR and catch changes; zero discordants is `p=None`, not equality. No certification language: a fixed rule is measured, never certified.
+- **`plan_power`** — the whole verdict distribution at candidate true PFAs, under the two-sided CP convention the verdicts use (no one-sided power exists in cfar). False-conservative is surfaced as the safety-critical column. Anchors: true 8% at target 5% detected 72.3% / 96.8% at n=450 / 1000; false over_budget at true=target ≈1.95%.
+- **`compare_manifests`** — deterministic artifact diff: threshold/CI deltas, route adds/removes, changed fields, both hashes, `comparable=False` reasons, decision flips on `reference_scores=` (strict operator). Facts only — no "within noise" or "distinguishable" claims; operational impact needs fresh paired validation.
+- **HTML validation reports** — `export_report()` on both report types: self-contained, prominent CONTAMINATED / IDENTITY UNVERIFIED / INCONCLUSIVE banners, full 64-char manifest sha, escaped caller strings, "a validation report, not a certificate" footer.
+- **Decision logging** — `RouteDecision.to_dict()` / `DecisionReport.to_dict()` (JSON-ready); README documents the full JSONL record pattern (schema + cfar versions, manifest SHA, pseudonymous case id, identity result, fail-open reason).
+- **Docs** — README gains: the strict operator + migration note, H0/H1 labeling doctrine (block-gate vs routing-gate assignments; deployment distribution; near-misses; separate stress sets), CI gate-regression policy (`over_budget` fails; `inconclusive` fails or needs a per-release, named-owner, expiring waiver; frozen set = regression evidence, not confirmatory validation), boot-time verification + the fail-policy matrix keyed to `decision_scope` (fail-open for optimization gates, fail-closed for guardrails, fail-fast on identity mismatch), decision logging, fixed rules, manifest diffing, power planning, and five new API-map rows. Also repaired 15 em-dashes mangled into a literal `{em}` placeholder in the v0.6.0 README.
+- +67 tests (356 total): predicate (13), fixed rules (22), power planning (8), manifest diff (14), HTML export (6), to_dict round-trips (4).
 
 ### 0.6.0 — 2026-12-23
 The multi-route release: what six independently calibrated routes do *as a system* is now measurable, decidable, and plannable. Scope converged with an external reviewer after a contested triage: every "already implemented" claim was verified against source before being accepted, and the reviewer's statistical reference points were reproduced — exposing a convention trap this release closes (their one-sided 95% anchors — n=59, x≤14 at n=450 — are valid mathematics but do not govern cfar's two-sided verdicts, under which the answers are n=72 and x≤13).

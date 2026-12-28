@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 from cfar.exceptions import ValidationError
+from cfar.predicate import exceeds
 
 __all__ = ["RouteDecision", "DecisionReport", "decide_route", "summarize_decisions"]
 
@@ -69,6 +70,23 @@ class RouteDecision:
     """The activation policy in effect (see :data:`POLICIES`)."""
     true_route: str | None = None
     """The ground-truth route this case belonged to, when supplied."""
+
+    def to_dict(self) -> dict:
+        """Plain (JSON-ready) representation for decision logging.
+
+        The decision log record needs more than this — schema and cfar
+        versions, the manifest SHA-256, the input scores, the identity
+        verification result, a timestamp, and a pseudonymous case id —
+        see the production patterns in the README. This method covers
+        the decision half of that record.
+        """
+        return {
+            "state": self.state,
+            "accepted_route": self.accepted_route,
+            "triggered_routes": list(self.triggered_routes),
+            "policy": self.policy,
+            "true_route": self.true_route,
+        }
 
 
 def decide_route(
@@ -134,7 +152,7 @@ def decide_route(
         if value != value or value < 0.0 or value > 1.0:
             uncertifiable = True
             continue
-        if value > float(threshold):
+        if exceeds(value, threshold):
             triggered.append((route, value))
     if set(thresholds) - set(scores):
         # a calibrated route received no score: the decision is incomplete
@@ -223,6 +241,20 @@ class DecisionReport:
     """abstain_multiple / n — the multiple-activation conflict rate."""
     zero_activation_rate: float = 0.0
     """abstain_zero / n."""
+
+    def to_dict(self) -> dict:
+        """Plain (JSON-ready) representation of the joint metrics."""
+        return {
+            "n": self.n,
+            "graded": self.graded,
+            "counts": dict(self.counts),
+            "coverage": self.coverage,
+            "accepted_precision": self.accepted_precision,
+            "wrong_acceptance_rate": self.wrong_acceptance_rate,
+            "abstention_rate": self.abstention_rate,
+            "conflict_rate": self.conflict_rate,
+            "zero_activation_rate": self.zero_activation_rate,
+        }
 
     def summary(self) -> str:
         """Fixed-width ASCII summary of the joint decision metrics."""
