@@ -17,12 +17,16 @@ from cfar import (
     ValidationError,
     calibrate_from_dataset,
     calibrate_from_texts,
+    plan_pfa,
     validate_from_dataset,
     validate_from_texts,
     validate_pfa,
+    validate_system_from_texts,
+    validate_system_pfa,
 )
 from cfar.validation import (
     RouteValidation,
+    SystemValidation,
     ValidationReport,
     _clopper_pearson,
     _verdict,
@@ -658,3 +662,279 @@ class TestH1SampleRecording:
         artifact = manifest.routes[ROUTE]
         assert artifact.h1_sample is None
         assert artifact.n_h1_samples == 0
+
+
+class TestPlanPfa:
+    """0.6.0: sample-size planning with the convention stamped on it."""
+
+    def test_two_sided_anchors(self):
+        plan = plan_pfa(0.05)
+        assert plan.min_n_zero_exceedance == 72
+        assert plan.sided == "two"
+        assert "cfar verdict convention" in plan.convention
+
+    def test_one_sided_anchors(self):
+        plan = plan_pfa(0.05, sided="one")
+        assert plan.min_n_zero_exceedance == 59
+        assert "NOT the convention" in plan.convention
+
+    def test_max_exceedances_at_n_450(self):
+        two = plan_pfa(0.05, n=450)
+        assert two.max_exceedances == 13
+        assert two.upper_bound_at_max == pytest.approx(0.048894, abs=1e-5)
+        one = plan_pfa(0.05, n=450, sided="one")
+        assert one.max_exceedances == 14
+        assert one.upper_bound_at_max == pytest.approx(0.048210, abs=1e-5)
+
+    def test_too_small_n_reports_none(self):
+        plan = plan_pfa(0.05, n=50)
+        assert plan.max_exceedances is None
+        assert plan.upper_bound_at_max is None
+        assert "TOO SMALL" in plan.summary()
+
+    def test_two_sided_matches_verdict_convention(self):
+        # the planning bound must be the same limit the verdicts use
+        plan = plan_pfa(0.05, n=450)
+        assert plan.upper_bound_at_max == pytest.approx(
+            _clopper_pearson(13, 450)[1]
+        )
+
+    def test_one_sided_never_matches_verdict_convention(self):
+        plan = plan_pfa(0.05, n=450, sided="one")
+        assert plan.upper_bound_at_max < _clopper_pearson(14, 450)[1]
+
+    def test_min_n_is_tight(self):
+        # one below the minimum fails, the minimum certifies
+        plan = plan_pfa(0.05)
+        n = plan.min_n_zero_exceedance
+        assert _clopper_pearson(0, n)[1] < 0.05
+        assert _clopper_pearson(0, n - 1)[1] >= 0.05
+
+    def test_summary_carries_independence_caveat(self):
+        assert "independent" in plan_pfa(0.05, n=100).summary()
+
+    def test_invalid_inputs_refuse(self):
+        for kwargs in (
+            {"target_pfa": 0.0},
+            {"target_pfa": 1.5},
+            {"confidence": 0.0},
+            {"confidence": 1.0},
+            {"sided": "both"},
+            {"n": 0},
+            {"n": 10.5},
+        ):
+            base = {"target_pfa": 0.05}
+            base.update(kwargs)
+            with pytest.raises(ValidationError):
+                plan_pfa(**base)
+
+
+class TestSystemValidation:
+    """0.6.0: joint any-rate validation, union-bound budget, cluster units."""
+
+    def make_evidence(self, seed: int = 7):
+        rng = np.random.default_rng(seed)
+        h0 = {"a": rng.beta(2, 8, 400), "b": rng.beta(2, 8, 400)}
+        evidence = MultiRouteCalibrator(system_pfa=0.05).calibrate(h0)
+        return evidence, h0, rng
+
+    def test_any_route_event_counting(self):
+        evidence, h0, rng = self.make_evidence()
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        assert report.unit == "case"
+        assert report.n_units == 200
+        manual = (
+            (fresh["a"] > evidence.manifest.routes["a"].threshold)
+            | (fresh["b"] > evidence.manifest.routes["b"].threshold)
+        )
+        assert report.n_exceedances == int(manual.sum())
+        assert report.per_route_exceedances["a"] == int(
+            (fresh["a"] > evidence.manifest.routes["a"].threshold).sum()
+        )
+
+    def test_verdict_from_exact_limits(self):
+        evidence, h0, rng = self.make_evidence()
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        lo, hi = _clopper_pearson(report.n_exceedances, report.n_units)
+        assert report.cp_low == pytest.approx(lo)
+        assert report.cp_high == pytest.approx(hi)
+        assert report.verdict == _verdict(lo, hi, 0.05)
+
+    def test_target_defaults_to_manifest_budget(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        assert report.target_system_pfa == pytest.approx(0.05)
+
+    def test_explicit_target_overrides(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(
+            evidence.manifest, fresh, target_system_pfa=0.10
+        )
+        assert report.target_system_pfa == pytest.approx(0.10)
+
+    def test_missing_budget_refuses(self):
+        rng = np.random.default_rng(5)
+        h0 = {"a": rng.beta(2, 8, 400), "b": rng.beta(2, 8, 400)}
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(h0)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        with pytest.raises(ValidationError, match="joint budget"):
+            validate_system_pfa(evidence.manifest, fresh)
+
+    def test_union_bound_reported(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        expected = sum(
+            artifact.target_pfa for artifact in evidence.manifest.routes.values()
+        )
+        assert report.union_bound_budget == pytest.approx(expected)
+
+    def test_cluster_unit_aggregates(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(21)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        ids = np.repeat(np.arange(50), 4)  # 50 clusters of 4 sibling cases
+        report = validate_system_pfa(evidence.manifest, fresh, cluster_ids=ids)
+        assert report.unit == "cluster"
+        assert report.n_units == 50
+        manual = (
+            (fresh["a"] > evidence.manifest.routes["a"].threshold)
+            | (fresh["b"] > evidence.manifest.routes["b"].threshold)
+        )
+        manual_clusters = sum(
+            1 for c in range(50) if manual[c * 4:(c + 1) * 4].any()
+        )
+        assert report.n_exceedances == manual_clusters
+
+    def test_raw_scores_contaminated_none(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        assert report.contaminated is None
+
+    def test_identical_sample_refuses_then_contaminates(self):
+        evidence, h0, _ = self.make_evidence()
+        with pytest.raises(ValidationError, match="allow_overlap"):
+            validate_system_pfa(evidence.manifest, h0)
+        report = validate_system_pfa(evidence.manifest, h0, allow_overlap=True)
+        assert report.contaminated is True
+
+    def test_mismatched_sizes_refuse(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        bad = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 100)}
+        with pytest.raises(ValidationError, match="SAME held-out"):
+            validate_system_pfa(evidence.manifest, bad)
+
+    def test_partial_coverage_refuses(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200)}
+        with pytest.raises(ValidationError, match="missing"):
+            validate_system_pfa(evidence.manifest, fresh)
+
+    def test_unknown_route_refuses(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {
+            "a": rng.beta(2, 8, 200),
+            "b": rng.beta(2, 8, 200),
+            "ghost": rng.beta(2, 8, 200),
+        }
+        with pytest.raises(ValidationError, match="absent from the manifest"):
+            validate_system_pfa(evidence.manifest, fresh)
+
+    def test_bad_cluster_ids_refuse(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        with pytest.raises(ValidationError, match="cluster_ids"):
+            validate_system_pfa(
+                evidence.manifest, fresh, cluster_ids=np.arange(10)
+            )
+
+    def test_save_load_roundtrip(self, tmp_path):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        report = validate_system_pfa(evidence.manifest, fresh)
+        path = report.save(tmp_path / "system.json")
+        loaded = SystemValidation.load(path)
+        assert loaded.to_dict() == report.to_dict()
+
+    def test_summary_mentions_union_bound(self):
+        evidence, _, _ = self.make_evidence()
+        rng = np.random.default_rng(99)
+        fresh = {"a": rng.beta(2, 8, 200), "b": rng.beta(2, 8, 200)}
+        text = validate_system_pfa(evidence.manifest, fresh).summary()
+        assert "union-bound" in text
+        assert "unit: case" in text
+
+
+class TestSystemValidationFromTexts:
+    """0.6.0: shared-stream system validation with hash split protection."""
+
+    def make_manifest(self, seed: int = 3):
+        rng = np.random.default_rng(seed)
+        h0 = {
+            "a": [f"benign a{i}" for i in range(300)],
+            "b": [f"benign b{i}" for i in range(300)],
+        }
+        scorers = {
+            "a": lambda t: rng.random(len(t)),
+            "b": lambda t: rng.random(len(t)),
+        }
+        evidence = calibrate_from_texts(
+            scorers, h0, system_pfa=0.05,
+            scorer_identity={"a": {"model": "m1"}, "b": {"model": "m1"}},
+        )
+        return evidence.manifest, scorers, rng
+
+    def test_clean_pass_with_hash_protection(self):
+        manifest, scorers, rng = self.make_manifest()
+        fresh = [f"fresh query {i}" for i in range(100)]
+        report = validate_system_from_texts(
+            manifest, scorers, fresh,
+            scorer_identity={"a": {"model": "m1"}, "b": {"model": "m1"}},
+        )
+        assert report.contaminated is False
+        assert report.identity_checked is True
+        assert report.unit == "case" and report.n_units == 100
+
+    def test_calibration_text_refuses(self):
+        manifest, scorers, rng = self.make_manifest()
+        fresh = [f"fresh query {i}" for i in range(100)] + ["benign a0"]
+        with pytest.raises(ValidationError, match="overlap"):
+            validate_system_from_texts(manifest, scorers, fresh)
+
+    def test_identity_mismatch_refuses(self):
+        manifest, scorers, rng = self.make_manifest()
+        fresh = [f"fresh query {i}" for i in range(100)]
+        with pytest.raises(ValidationError, match="identity"):
+            validate_system_from_texts(
+                manifest, scorers, fresh,
+                scorer_identity={"a": {"model": "other"}, "b": {"model": "m1"}},
+            )
+
+    def test_no_identity_supplied_reports_unverified(self):
+        manifest, scorers, rng = self.make_manifest()
+        fresh = [f"fresh query {i}" for i in range(100)]
+        report = validate_system_from_texts(manifest, scorers, fresh)
+        assert report.identity_checked is False
+
+    def test_cluster_ids_on_shared_stream(self):
+        manifest, scorers, rng = self.make_manifest()
+        fresh = [f"fresh query {i}" for i in range(100)]
+        ids = np.repeat(np.arange(20), 5)
+        report = validate_system_from_texts(
+            manifest, scorers, fresh, cluster_ids=ids
+        )
+        assert report.unit == "cluster" and report.n_units == 20

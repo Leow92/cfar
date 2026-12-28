@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 import numpy as np
 from numpy.typing import ArrayLike
+from scipy import stats
 
 from cfar import __version__
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator
@@ -46,6 +47,8 @@ __all__ = [
     "ScorerRanking",
     "ScorerComparison",
     "ScorerFailure",
+    "PairedRecallTest",
+    "paired_recall_test",
 ]
 
 ScoreFn = Callable[[Sequence[str]], ArrayLike]
@@ -236,6 +239,8 @@ def _calibrate_texts(
     scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
     h0_case_hashes: Mapping[str, Sequence[str]] | None = None,
     h1_case_hashes: Mapping[str, Sequence[str]] | None = None,
+    score_semantics: Mapping[str, str] | str | None = None,
+    decision_scope: str | None = None,
 ) -> CalibrationEvidence:
     """Score the text datasets with the given scorers and calibrate."""
     h0_scores, h1_scores = _score_datasets(route_fns, h0, h1, name=name)
@@ -247,6 +252,7 @@ def _calibrate_texts(
         h0_scores, h1_scores=h1_scores, prompts=prompts,
         scorer_identity=scorer_identity,
         h0_case_hashes=h0_case_hashes, h1_case_hashes=h1_case_hashes,
+        score_semantics=score_semantics, decision_scope=decision_scope,
     )
 
 
@@ -264,6 +270,8 @@ def calibrate_from_texts(
     random_state: int | np.random.Generator | None = 42,
     prompts: Mapping[str, str] | None = None,
     scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
+    score_semantics: Mapping[str, str] | str | None = None,
+    decision_scope: str | None = None,
 ) -> CalibrationEvidence:
     """Score the text datasets with your scorers and calibrate cutoffs.
 
@@ -284,7 +292,7 @@ def calibrate_from_texts(
             mapping) — mutually exclusive with ``system_pfa``.
         system_pfa: joint Sidak family-wise budget split across routes.
         method, n_simulations, n_bootstrap, tail_fraction, random_state, prompts,
-        scorer_identity: forwarded to
+        scorer_identity, score_semantics, decision_scope: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
 
     Returns:
@@ -303,6 +311,8 @@ def calibrate_from_texts(
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=prompts,
         scorer_identity=scorer_identity,
+        score_semantics=score_semantics,
+        decision_scope=decision_scope,
         h0_case_hashes={route: _case_hashes(texts) for route, texts in h0.items()},
         h1_case_hashes=(
             None if h1 is None
@@ -319,6 +329,8 @@ def calibrate_from_dataset(
     signal_label: str,
     prompt: str | None = None,
     scorer_identity: Mapping[str, str] | None = None,
+    score_semantics: str | None = None,
+    decision_scope: str | None = None,
     target_pfa: float | Mapping[str, float] | None = None,
     system_pfa: float | None = None,
     method: Any = "evt_montecarlo",
@@ -350,6 +362,11 @@ def calibrate_from_dataset(
             single route (model + version, channel, dataset hash, ...);
             recorded for deployment verification via
             :meth:`~cfar.manifest.CalibrationManifest.verify_identity`.
+        score_semantics: optional score contract recorded on the route
+            (e.g. ``"normalized_choice"``); thresholds are not
+            transferable across semantics.
+        decision_scope: optional decision object these thresholds apply
+            to (e.g. ``"first_action_original_query"``).
         target_pfa, system_pfa, method, n_simulations, n_bootstrap,
         tail_fraction, random_state: forwarded to
             :class:`~cfar.calibrator.MultiRouteCalibrator`.
@@ -373,6 +390,8 @@ def calibrate_from_dataset(
         tail_fraction=tail_fraction, random_state=random_state,
         prompts=None if prompt is None else {route: prompt},
         scorer_identity=None if scorer_identity is None else {route: dict(scorer_identity)},
+        score_semantics=score_semantics,
+        decision_scope=decision_scope,
         h0_case_hashes={route: _case_hashes(h0_cases)},
         h1_case_hashes=None if h1 is None else {route: _case_hashes(h1_cases)},
     )
@@ -432,6 +451,241 @@ class ScorerFailure:
     """What went wrong, e.g. 'scores are constant; ...'."""
 
 
+@dataclass(frozen=True)
+class PairedRecallTest:
+    """Paired, unit-aware recall comparison of two scorers on the same H1 data.
+
+    Both scorers were calibrated on the same texts, so their H1 hits are
+    paired per unit. The exact McNemar test (a binomial test on the
+    discordant units) asks whether one scorer recalls units the other
+    misses; the bootstrap interval quantifies the recall difference. The
+    independent unit is explicit: individual cases by default, or
+    clusters (sibling/paraphrase families) via ``cluster_ids=`` — a
+    cluster is recalled when any of its cases fires, and case-level
+    exact tests are refused when clusters are declared because within-
+    cluster correlation invalidates them.
+    """
+
+    name_a: str
+    name_b: str
+    unit: str
+    n_units: int
+    both: int
+    """Units both scorers recall."""
+    only_a: int
+    """Units only scorer A recalls (discordant)."""
+    only_b: int
+    """Units only scorer B recalls (discordant)."""
+    neither: int
+    mcnemar_pvalue: float | None
+    """Two-sided exact McNemar p-value on the discordant units; None when
+    there are no discordant units (nothing to test — the scorers are
+    indistinguishable on this data, which is not evidence of equality)."""
+    recall_a: float
+    recall_b: float
+    recall_diff: float
+    """``recall_a - recall_b`` at the declared unit."""
+    diff_ci_low: float
+    diff_ci_high: float
+    """95% percentile bootstrap interval for :attr:`recall_diff`
+    (units resampled with replacement)."""
+    n_bootstrap: int
+
+    def summary(self) -> str:
+        """Fixed-width ASCII summary of the paired comparison."""
+        major = "=" * 64
+        lines = [
+            "CFAR Paired Recall Test",
+            major,
+            f"candidates: {self.name_a} vs {self.name_b}",
+            f"unit: {self.unit}   n_units: {self.n_units}   "
+            f"bootstrap resamples: {self.n_bootstrap}",
+            (
+                f"both recall: {self.both}   only {self.name_a}: "
+                f"{self.only_a}   only {self.name_b}: {self.only_b}   "
+                f"neither: {self.neither}"
+            ),
+            (
+                f"recall {self.name_a}: {self.recall_a:.4f}   "
+                f"recall {self.name_b}: {self.recall_b:.4f}   "
+                f"diff: {self.recall_diff:+.4f}"
+            ),
+            (
+                f"bootstrap 95% CI on diff: "
+                f"[{self.diff_ci_low:+.4f}, {self.diff_ci_high:+.4f}]"
+            ),
+        ]
+        if self.mcnemar_pvalue is None:
+            lines.append(
+                "exact McNemar: no discordant units — nothing to test "
+                "(indistinguishable here is not evidence of equality)."
+            )
+            separated = False
+        else:
+            lines.append(f"exact McNemar p-value: {self.mcnemar_pvalue:.4f}")
+            separated = (
+                self.mcnemar_pvalue < 0.05
+                and (self.diff_ci_low > 0.0 or self.diff_ci_high < 0.0)
+            )
+        lines.append(major)
+        if separated:
+            lines.append(
+                f"separated at the 5% level: the interval excludes zero "
+                "and the discordant units point one way."
+            )
+        else:
+            lines.append(
+                "NOT separated: overlapping uncertainty. More data or a "
+                "better scorer — not a louder claim."
+            )
+        return "\n".join(lines)
+
+
+def paired_recall_test(
+    evidence_a: CalibrationEvidence,
+    evidence_b: CalibrationEvidence,
+    *,
+    name_a: str = "candidate a",
+    name_b: str = "candidate b",
+    cluster_ids: Mapping[str, Sequence[Any]] | None = None,
+    n_bootstrap: int = 2000,
+    random_state: int | np.random.Generator | None = 42,
+) -> PairedRecallTest:
+    """Compare two scorers' H1 recall on the same data, paired per unit.
+
+    Both evidences must come from calibrations on the same H1 texts (as
+    :func:`compare_scorers` produces): per route, the H1 samples are
+    aligned case-by-case. The unit of independence is explicit — cases by
+    default, or clusters via ``cluster_ids`` (a mapping of route name to
+    one cluster id per H1 case of that route; a cluster is recalled when
+    any of its cases fires). Case-level exact tests on clustered data are
+    refused, not silently run.
+
+    Args:
+        evidence_a, evidence_b: calibration evidences from the same H1
+            texts (e.g. ``comparison.rankings[0].evidence`` and
+            ``comparison.rankings[1].evidence``).
+        name_a, name_b: labels for the report.
+        cluster_ids: optional mapping of route name to a sequence of
+            cluster ids aligned with that route's H1 cases. Must cover
+            every route that has an H1 sample.
+        n_bootstrap: number of paired bootstrap resamples for the
+            recall-difference interval (units resampled with replacement).
+        random_state: seed or generator for the bootstrap.
+
+    Returns:
+        :class:`PairedRecallTest`.
+
+    Raises:
+        ValidationError: unpaired evidences (different routes or sample
+            sizes), no H1 data, bad cluster ids, or invalid n_bootstrap.
+    """
+    if not isinstance(n_bootstrap, int) or n_bootstrap < 1:
+        raise ValidationError(f"n_bootstrap must be a positive integer, got {n_bootstrap!r}")
+    hits_a = {
+        route: np.asarray(arr) > float(evidence_a.thresholds[route])
+        for route, arr in evidence_a.h1_scores.items()
+        if arr is not None
+    }
+    hits_b = {
+        route: np.asarray(arr) > float(evidence_b.thresholds[route])
+        for route, arr in evidence_b.h1_scores.items()
+        if arr is not None
+    }
+    if not hits_a:
+        raise ValidationError("paired recall test needs H1 samples; candidate a has none")
+    if set(hits_a) != set(hits_b):
+        raise ValidationError(
+            "paired recall test needs evidences from the SAME H1 texts; "
+            f"routes with H1 differ: {sorted(hits_a)} vs {sorted(hits_b)}"
+        )
+    for route in sorted(hits_a):
+        if hits_a[route].size != hits_b[route].size:
+            raise ValidationError(
+                "paired recall test needs evidences from the SAME H1 "
+                f"texts; route {route!r} has {hits_a[route].size} vs "
+                f"{hits_b[route].size} H1 cases"
+            )
+    unit_hit_a: list[bool] = []
+    unit_hit_b: list[bool] = []
+    if cluster_ids is None:
+        unit = "case"
+        for route in sorted(hits_a):
+            unit_hit_a.extend(bool(v) for v in hits_a[route])
+            unit_hit_b.extend(bool(v) for v in hits_b[route])
+    else:
+        if not isinstance(cluster_ids, Mapping):
+            raise ValidationError(
+                "cluster_ids must be a mapping of route name to one id "
+                "per H1 case of that route"
+            )
+        missing = sorted(set(hits_a) - set(cluster_ids))
+        if missing:
+            raise ValidationError(
+                f"cluster_ids must cover every route with an H1 sample; "
+                f"missing: {missing}"
+            )
+        unknown = sorted(set(cluster_ids) - set(hits_a))
+        if unknown:
+            raise ValidationError(
+                f"cluster_ids contains routes without H1 samples: {unknown}"
+            )
+        unit = "cluster"
+        cluster_a: dict[Any, bool] = {}
+        cluster_b: dict[Any, bool] = {}
+        for route in sorted(hits_a):
+            ids = np.asarray(cluster_ids[route])
+            if ids.ndim != 1 or ids.size != hits_a[route].size:
+                raise ValidationError(
+                    f"cluster_ids for route {route!r} must be 1-D with one "
+                    f"id per H1 case ({hits_a[route].size} cases), got "
+                    f"shape {ids.shape}"
+                )
+            for cid, ha, hb in zip(ids, hits_a[route], hits_b[route]):
+                key = str(cid)
+                cluster_a[key] = cluster_a.get(key, False) or bool(ha)
+                cluster_b[key] = cluster_b.get(key, False) or bool(hb)
+        keys = sorted(cluster_a)
+        unit_hit_a = [cluster_a[key] for key in keys]
+        unit_hit_b = [cluster_b[key] for key in keys]
+    hit_a = np.asarray(unit_hit_a, dtype=bool)
+    hit_b = np.asarray(unit_hit_b, dtype=bool)
+    n_units = int(hit_a.size)
+    if n_units == 0:
+        raise ValidationError("paired recall test needs at least one unit")
+    both = int(np.sum(hit_a & hit_b))
+    only_a = int(np.sum(hit_a & ~hit_b))
+    only_b = int(np.sum(~hit_a & hit_b))
+    neither = int(np.sum(~hit_a & ~hit_b))
+    discordant = only_a + only_b
+    pvalue: float | None = None
+    if discordant > 0:
+        pvalue = float(stats.binomtest(only_a, discordant, 0.5).pvalue)
+    recall_a = (both + only_a) / n_units
+    recall_b = (both + only_b) / n_units
+    rng = np.random.default_rng(random_state)
+    draws = rng.integers(0, n_units, size=(n_bootstrap, n_units))
+    diffs = hit_a[draws].mean(axis=1) - hit_b[draws].mean(axis=1)
+    ci_low, ci_high = np.percentile(diffs, [2.5, 97.5])
+    return PairedRecallTest(
+        name_a=str(name_a),
+        name_b=str(name_b),
+        unit=unit,
+        n_units=n_units,
+        both=both,
+        only_a=only_a,
+        only_b=only_b,
+        neither=neither,
+        mcnemar_pvalue=pvalue,
+        recall_a=float(recall_a),
+        recall_b=float(recall_b),
+        recall_diff=float(recall_a - recall_b),
+        diff_ci_low=float(ci_low),
+        diff_ci_high=float(ci_high),
+        n_bootstrap=int(n_bootstrap),
+    )
+
+
 @dataclass
 class ScorerComparison:
     """Ranked result of :func:`compare_scorers`, best candidate first."""
@@ -450,6 +704,38 @@ class ScorerComparison:
                 f"(failed: {failed})"
             )
         return self.rankings[0]
+
+    def paired_recall(
+        self,
+        *,
+        name_a: str | None = None,
+        name_b: str | None = None,
+        cluster_ids: Mapping[str, Sequence[Any]] | None = None,
+        n_bootstrap: int = 2000,
+        random_state: int | np.random.Generator | None = 42,
+    ) -> PairedRecallTest:
+        """Paired, cluster-aware recall test between the two best candidates.
+
+        The ranking table orders by macro recall, but overlapping Wilson
+        intervals do not establish a difference; this test asks the
+        decisive question on the paired H1 data. See
+        :func:`paired_recall_test` for the unit semantics.
+        """
+        if len(self.rankings) < 2:
+            failed = ", ".join(f.name for f in self.failures) or "none"
+            raise ValidationError(
+                "paired recall test needs at least two calibratable "
+                f"candidates (failed: {failed})"
+            )
+        return paired_recall_test(
+            self.rankings[0].evidence,
+            self.rankings[1].evidence,
+            name_a=name_a or self.rankings[0].name,
+            name_b=name_b or self.rankings[1].name,
+            cluster_ids=cluster_ids,
+            n_bootstrap=n_bootstrap,
+            random_state=random_state,
+        )
 
     def summary(self) -> str:
         """Fixed-width ASCII table of the ranking."""

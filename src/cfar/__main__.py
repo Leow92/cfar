@@ -26,11 +26,18 @@ and dataset files are optional layers:
      evidence = calibrate_from_dataset(score_fn, "data.json",
                                        route="r", signal_label="s")
 
-Compare candidates under the same budget:
+Compare candidates under the same budget (paired_recall() is the
+decisive test between the top two):
      compare_scorers(...) / compare_scorers_on_dataset(...)
+Plan the held-out sample size before collecting it:
+     plan_pfa(0.05)  # convention labeled: two-sided matches the verdicts
 Validate on held-out data (refuses overlap with the calibration split):
      validate_pfa(manifest, heldout_h0) / validate_from_texts(...)
      / validate_from_dataset(...)
+Validate the joint any-route rate (system level, cluster-aware):
+     validate_system_pfa(...) / validate_system_from_texts(...)
+Decide multi-route cases with explicit states (abstain, never guess):
+     gate.decide(scores) / summarize_decisions(decisions)
 Monitor live benign traffic against the calibrated fingerprint:
      DriftMonitor.from_manifest("m.json").check(route, live_scores)
 

@@ -210,6 +210,11 @@ gitignored `examples/data/`, like all demo data.
 | Split protection: refusal on any overlap between calibration and held-out data (multiset case hashes; order-invariant sample match at the scores level) | built into `cfar.validation` (`allow_overlap=True` stamps the report contaminated) |
 | Scorer binding: the validation report is bound to the exact calibration (manifest canonical SHA-256) and verifies recorded identity + prompt hash when supplied | `ValidationReport.manifest_sha256`, `identity_checked` |
 | Drift detection of live benign traffic against the stored H0 baseline | `DriftMonitor.check()` |
+| Sample-size planning with the confidence convention stamped on every output (one-sided bounds certify with fewer cases than the two-sided limits the verdicts use) | `plan_pfa` |
+| System-level validation of the joint any-route false-alarm rate: a single per-unit binomial (no cross-route independence needed), union-bound budget reported, cluster units via `cluster_ids=` | `validate_system_pfa`, `validate_system_from_texts` |
+| Explicit multi-route decision states with a configurable activation policy and joint metrics (coverage, accepted precision, conflict rate) | `RuntimeGate.decide()`, `summarize_decisions` |
+| Paired, cluster-aware scorer comparison: exact McNemar on the discordant units + a bootstrap CI on the recall difference | `paired_recall_test`, `ScorerComparison.paired_recall()` |
+| Score contract + decision scope recorded in the manifest (thresholds are not transferable across score semantics; stateful reuse requires recalibration) | `calibrate(..., score_semantics=, decision_scope=)` |
 
 ## How it works
 
@@ -220,15 +225,21 @@ Five steps, each a small API:
    (or skip this and pass raw scores directly).
 2. **Compare candidates** *(optional)* — prompts, models, or heuristics on
    the same data under the same budget; the ranking tells you whether the
-   prompt must change or only the threshold.
+   prompt must change or only the threshold. `paired_recall()` then asks
+   the decisive question: exact McNemar on the discordant units,
+   cluster-aware, with a bootstrap CI on the recall difference.
 3. **Calibrate** — one call turns the benign/signal samples into γ, CI,
    PFA, advisories, and a manifest (with the prompt recorded).
 4. **Validate** — `validate_pfa` / `validate_from_texts` /
    `validate_from_dataset` check the thresholds on a fresh held-out H0
    sample (exact Clopper-Pearson verdicts; refuses overlap with the
-   calibration split).
+   calibration split); `validate_system_pfa` certifies the joint
+   any-route rate, and `plan_pfa` sizes the held-out sample before you
+   collect it.
 5. **Gate** — `RuntimeGate.evaluate()` returns every triggered route,
-   ranked; lookup is a pre-cached dict access.
+   ranked; `RuntimeGate.decide()` classifies the multi-route case into
+   explicit states (accept / abstain / uncertifiable) under a declared
+   activation policy.
 6. **Monitor** — `DriftMonitor.check()` compares live benign traffic to
    the stored H0 baseline; flagged drift means recalibrate.
 
@@ -392,6 +403,16 @@ under "Failed candidates" with its reason instead of aborting the
 comparison: a degenerate scorer is a finding about that candidate, not
 about your evaluation.
 
+**Record the score contract.** `calibrate(..., score_semantics=)` records
+what the scores are (`"normalized_choice"`, `"raw_logodds"`,
+`"cosine"`, ...) per route, and `decision_scope=` records what decision
+they feed (e.g. `"first_action_original_query"`). Thresholds are not
+transferable across semantics {em} normalized choice probabilities are
+dependent and sum to one {em} and a scorer calibrated on the original
+query is not automatically valid after tool observations or on later
+turns. Recording the contract makes both mistakes checkable at audit
+time.
+
 ## Drift monitoring
 
 `DriftMonitor.check(route, live_h0_scores)` compares a live benign sample
@@ -415,6 +436,29 @@ Three honest caveats:
   None`, `baseline_kind == "fingerprint"`) — a fingerprint is a set of
   ordered quantiles, not an i.i.d. sample, so the KS null does not hold.
   Recalibrate to get a genuine two-sample baseline.
+
+## Planning: how much held-out data?
+
+Certification is a sample-size question before it is a statistics
+question. `plan_pfa` answers it before any data is collected {em} and
+stamps the confidence convention on every output, because the
+convention is part of the answer:
+
+```python
+from cfar import plan_pfa
+
+plan_pfa(0.05)                # two-sided 95%: the convention verdicts use
+# -> zero-exceedance minimum: n = 72
+plan_pfa(0.05, n=450)         # -> at most 13 exceedances certify (4.889%)
+plan_pfa(0.05, sided="one")   # -> min n = 59, 14 at n = 450: NOT the
+                              #    convention cfar verdicts use
+```
+
+A plan made one-sided and a verdict read two-sided is a false
+certification {em} which is why the convention is a field on the plan,
+not a footnote. Planning assumes independent Bernoulli cases and a
+threshold fixed independently of the evaluation scores; clustered or
+sibling queries violate the first assumption (declare the unit, below).
 
 ## Held-out validation
 
@@ -472,6 +516,74 @@ says. Saturated scores (point masses at the bounds) break the fitted
 methods outright: realized PFA 0.10 (100% `over_budget`) or a vacuous
 0.0 depending on method. The study prints every cell, favorable or not.
 
+**Clusters and siblings.** The exact limits assume independent cases.
+Sibling queries (paraphrases, template families, entity-pool reuse)
+correlate within a family, and case-level limits go invalid {em} the
+hash union catches literal reuse, not semantic siblings. Declare the
+independent unit instead: `validate_system_pfa(..., cluster_ids=)`
+aggregates to cluster level (a cluster exceeds when any of its cases
+fires) and `paired_recall_test(..., cluster_ids=)` runs the exact
+McNemar test on cluster-level outcomes. Case-level exact tests on
+declared clusters are refused, not silently run.
+
+## System-level validation (any-route)
+
+Per-route validation checks each route in isolation; the user
+experiences the **joint event** {em} does any route fire on a benign
+case? `validate_system_pfa` / `validate_system_from_texts` certify
+exactly that. The any-route event is a single per-unit binomial, so the
+exact Clopper-Pearson limits need no cross-route independence
+assumption {em} the dependence structure of the scores is irrelevant to
+the count.
+
+```python
+from cfar import validate_system_from_texts
+
+report = validate_system_from_texts(
+    manifest, scorers, shared_benign_stream,  # same cases, every route
+    cluster_ids=cluster_ids,                  # declare the unit
+)
+print(report.summary())
+```
+
+The report carries the **union-bound budget** {em} the sum of per-route
+targets, which is the joint budget per-route calibration delivers under
+*any* dependence structure. A system target below that sum is not
+covered by per-route calibration alone, and the summary says so instead
+of implying otherwise. `target_system_pfa=` defaults to the manifest's
+`system_pfa` budget when one was calibrated.
+
+## Multi-route decisions
+
+Per-route thresholds answer "does this route fire?"; they do not answer
+"what should the system do?" `RuntimeGate.decide()` gives the dispatch
+its explicit states instead of an implicit argmax:
+
+| state | meaning |
+|---|---|
+| `correct_accept` | exactly one route activates and it is the right one |
+| `wrong_accept` | exactly one route activates and it is the wrong one |
+| `abstain_zero` | no route activates |
+| `abstain_multiple` | multiple routes activate and the policy abstains (`exactly_one`), or the top score is tied (`top_one`) |
+| `uncalibrated_route` | a relevant route lacks a valid calibrated threshold (unknown route scored, calibrated route unscored, invalid score) {em} the decision cannot be certified |
+| `invalid_identity` | the deployed scorer failed `verify_identity` {em} the thresholds do not apply to this call |
+
+```python
+from cfar import RuntimeGate, summarize_decisions
+
+gate = RuntimeGate.from_manifest("manifest.json")
+decision = gate.decide(scores, true_route="search")  # graded, in evaluation
+decision = gate.decide(scores)                       # ungraded, in production
+report = summarize_decisions(decisions)
+print(report.summary())  # coverage, accepted precision, conflict rate
+```
+
+Under the default `exactly_one` policy, multiple activations abstain {em}
+never false-execute; `top_one` resolves to the highest score (a tie at
+the top abstains). Abstention is a decision, not a failure:
+`uncalibrated_route` and `invalid_identity` mark decisions the
+calibration cannot certify {em} count them, do not route around them.
+
 ## Why not hand-tuned thresholds
 
 Production stacks gate on magic numbers. `if score > 0.75` means nothing
@@ -484,6 +596,24 @@ per score scale — and nobody knows the resulting false-alarm rate.
 | per-model folklore | calibrated from your own benign traffic |
 | no alarm budget | Šidák-corrected system-wide PFA budget |
 | silent degradation | KS + Wasserstein drift monitoring |
+
+## Guarantees vs responsibilities
+
+cfar certifies a bounded decision gate. The package's guarantees stop at
+the left column; everything in the right column remains yours:
+
+| cfar guarantees (given the inputs) | remains the operator's job |
+|---|---|
+| exact Clopper-Pearson limits and verdicts on frozen thresholds over fresh held-out cases | the held-out cases being actually fresh {em} semantic disjointness; hash checks catch literal reuse, not paraphrase families |
+| refusal of calibration/evaluation overlap (manifest-wide hash union) | defining the independent unit (case vs cluster) and declaring `cluster_ids=` |
+| per-route and joint (any-route) false-alarm certification at the declared unit | safety screening before tool execution {em} route acceptance is not permission to run a tool |
+| identity binding of model / prompt / adapter / dataset / cfar-version to the threshold | everything downstream of the gate: argument correctness, planning, tool execution, end-to-end task success |
+| honest failure: degenerate inputs refuse; `inconclusive` is not validation | not over-reading a verdict on data that violates its assumptions |
+
+A calibrated first-action router does not establish argument
+correctness, safe tool execution, good planning, or end-to-end task
+success. Keep those claims separate {em} and measure the gate's marginal
+value against your baselines before adding it to the stack.
 
 ## What cfar is not
 
@@ -515,6 +645,17 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -v
 ```
+
+## Agent skill
+
+`skills/cfar-gating/` is a coding-assistant skill that encodes the
+right-tool-gating workflow (routes = decisions, plan the sample size,
+near-miss H0, compare + paired test, calibrate with the score contract,
+validate held-out per route and at system level, decide with explicit
+states, drift) plus the hard rules — so an agent building an orchestrator
+reaches for calibration instead of a hand-tuned cutoff. Copy it into
+your assistant's skill directory; the skill points back at this repo as
+the source of truth.
 
 ## License
 

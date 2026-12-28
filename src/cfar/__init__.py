@@ -4,14 +4,16 @@ from __future__ import annotations
 
 # NOTE: __version__ must be defined before the submodule imports below;
 # cfar.calibrator reads it at import time.
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 from cfar.adapters import from_cosine, from_logits, from_logprobs
 from cfar.calibrator import CalibrationEvidence, MultiRouteCalibrator, ThresholdCalibrator
 from cfar.dataset import DatasetRecord, load_dataset, validate_dataset
+from cfar.decision import DecisionReport, RouteDecision, summarize_decisions
 from cfar.exceptions import CFARError, CalibrationError, ValidationError
 from cfar.estimators import EstimationMethod, EstimationResult, estimate_threshold
 from cfar.harness import (
+    PairedRecallTest,
     ScoreFn,
     ScorerComparison,
     ScorerFailure,
@@ -20,15 +22,21 @@ from cfar.harness import (
     calibrate_from_texts,
     compare_scorers,
     compare_scorers_on_dataset,
+    paired_recall_test,
 )
 from cfar.manifest import CalibrationManifest, GateReport, RouteArtifact, RuntimeGate
 from cfar.monitor import DriftMonitor, DriftReport
 from cfar.validation import (
+    PfaPlan,
     RouteValidation,
+    SystemValidation,
     ValidationReport,
+    plan_pfa,
     validate_from_dataset,
     validate_from_texts,
     validate_pfa,
+    validate_system_from_texts,
+    validate_system_pfa,
 )
 
 __all__ = [
@@ -60,11 +68,21 @@ __all__ = [
     "ScorerRanking",
     "ScorerComparison",
     "ScorerFailure",
+    "PairedRecallTest",
+    "paired_recall_test",
+    "DecisionReport",
+    "RouteDecision",
+    "summarize_decisions",
     "DriftReport",
     "RouteValidation",
     "ValidationReport",
+    "SystemValidation",
+    "PfaPlan",
     "validate_pfa",
     "validate_from_texts",
     "validate_from_dataset",
+    "validate_system_pfa",
+    "validate_system_from_texts",
+    "plan_pfa",
     "__version__",
 ]
