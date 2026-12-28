@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from cfar.decision import RouteDecision, decide_route
 from cfar.exceptions import ValidationError
 
 __all__ = ["RouteArtifact", "CalibrationManifest", "GateReport", "RuntimeGate"]
@@ -83,6 +84,13 @@ class RouteArtifact:
     h1_case_hashes: list[str] | None = field(default=None, repr=False)
     """Sorted full SHA-256 hashes of the H1 (signal) calibration cases, when
     H1 texts were given. Same semantics as :attr:`h0_case_hashes`."""
+    score_semantics: str | None = None
+    """The score contract behind the scores this threshold was calibrated
+    on, e.g. ``"normalized_choice"`` (dependent probabilities that sum to
+    one), ``"raw_logodds"``, ``"cosine"``, ``"probability"``. Thresholds
+    are NOT transferable across semantics — a cutoff learned on normalized
+    choice probabilities means something different than one learned on
+    independent raw scores. Free-form string; recorded, not validated."""
 
     @property
     def simulated_pfa(self) -> float:
@@ -100,6 +108,13 @@ class CalibrationManifest:
     system_pfa_budget: float | None
     """Joint Sidak FWER budget, or None when per-route target PFA was used."""
     routes: dict[str, RouteArtifact]
+    decision_scope: str | None = None
+    """The decision object these thresholds apply to, e.g.
+    ``"first_action_original_query"``. A scorer calibrated on the original
+    query is not automatically valid after tool observations or on later
+    agent turns — stateful reuse needs a state-aware scorer, a new
+    evaluation contract, and recalibration. Free-form string; recorded,
+    not validated."""
 
     def to_dict(self) -> dict[str, Any]:
         """Plain (JSON-ready) dictionary representation of the manifest."""
@@ -107,6 +122,7 @@ class CalibrationManifest:
             "cfar_version": self.cfar_version,
             "created_at": self.created_at,
             "system_pfa_budget": self.system_pfa_budget,
+            "decision_scope": self.decision_scope,
             "routes": {name: asdict(artifact) for name, artifact in self.routes.items()},
         }
 
@@ -208,6 +224,11 @@ class CalibrationManifest:
                         if item.get("h1_case_hashes") is None
                         else [str(v) for v in item["h1_case_hashes"]]
                     ),
+                    score_semantics=(
+                        None
+                        if item.get("score_semantics") is None
+                        else str(item["score_semantics"])
+                    ),
                 )
                 for name, item in data["routes"].items()
             }
@@ -218,6 +239,11 @@ class CalibrationManifest:
                     None
                     if data.get("system_pfa_budget") is None
                     else float(data["system_pfa_budget"])
+                ),
+                decision_scope=(
+                    None
+                    if data.get("decision_scope") is None
+                    else str(data["decision_scope"])
                 ),
                 routes=routes,
             )
@@ -470,3 +496,56 @@ class RuntimeGate:
             floor = triggered[0][1] - min_margin
             triggered = [item for item in triggered if item[1] >= floor]
         return [route for route, _ in triggered]
+
+    def decide(
+        self,
+        scores: Mapping[str, float],
+        true_route: str | None = None,
+        *,
+        policy: str = "exactly_one",
+        identity_verified: bool = True,
+    ) -> RouteDecision:
+        """Decide one multi-route case with explicit abstention semantics.
+
+        Unlike :meth:`evaluate` (which returns triggered routes and leaves
+        the multi-route policy to the caller), ``decide`` classifies the
+        case into the explicit taxonomy of :mod:`cfar.decision`:
+        ``correct_accept`` / ``wrong_accept`` / ``accept`` (ungraded) /
+        ``abstain_zero`` / ``abstain_multiple`` / ``uncalibrated_route`` /
+        ``invalid_identity``. Under the default ``exactly_one`` policy,
+        multiple activations abstain — never false-execute. Aggregate a
+        batch with :func:`cfar.decision.summarize_decisions` for joint
+        metrics (coverage, accepted precision, conflict and abstention
+        rates).
+
+        Args:
+            scores: mapping of route name to a score in ``[0, 1]``. Every
+                calibrated route must be scored and no unknown route may
+                appear — otherwise the state is ``uncalibrated_route``
+                (the decision cannot be certified; same fail-closed rule
+                as the strict gate).
+            true_route: optional ground-truth route for this case (must be
+                a calibrated route); grades accepts into
+                ``correct_accept`` / ``wrong_accept``.
+            policy: ``"exactly_one"`` (default) or ``"top_one"`` (resolve
+                multiple activations to the highest score; a tie at the
+                top abstains).
+            identity_verified: pass False when
+                :meth:`~CalibrationManifest.verify_identity` reported a
+                mismatch — the state is then ``invalid_identity`` and the
+                thresholds do not apply to this call.
+
+        Returns:
+            :class:`cfar.decision.RouteDecision`.
+
+        Raises:
+            ValidationError: unknown policy, or a ground-truth route that
+                is not a calibrated route.
+        """
+        return decide_route(
+            self._thresholds,
+            scores,
+            true_route,
+            policy=policy,
+            identity_verified=identity_verified,
+        )

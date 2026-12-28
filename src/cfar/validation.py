@@ -42,13 +42,25 @@ Honesty notes, by design:
 * Text/dataset validation verifies the scorer identity and prompt hash
   recorded in the manifest when you supply them; a mismatch refuses.
   Without them the report says ``identity_checked=False``.
+* :func:`validate_system_pfa` / :func:`validate_system_from_texts`
+  validate the **joint any-route event** — does any route fire on a
+  benign case? A single per-unit binomial, so the exact limits need no
+  cross-route independence assumption; the union-bound budget (the sum of
+  per-route targets) is reported next to the system target. Clustered
+  held-out data declares its independent unit via ``cluster_ids=`` —
+  case-level exact limits are refused when clusters are declared.
+* :func:`plan_pfa` plans the held-out sample size before any data is
+  collected, with the confidence convention stamped on every output
+  (one-sided bounds certify with fewer cases than the two-sided limits
+  cfar's verdicts use — never plan with one and certify with the other).
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -63,9 +75,14 @@ from cfar.harness import _case_hashes
 from cfar.manifest import CalibrationManifest
 
 __all__ = [
+    "PfaPlan",
     "RouteValidation",
+    "SystemValidation",
     "ValidationReport",
+    "plan_pfa",
     "validate_pfa",
+    "validate_system_pfa",
+    "validate_system_from_texts",
     "validate_from_texts",
     "validate_from_dataset",
 ]
@@ -91,6 +108,175 @@ def _verdict(cp_low: float, cp_high: float, target: float) -> str:
     if cp_high < target:
         return "conservative"
     return "inconclusive"
+
+
+def _cp_upper(exceedances: int, n: int, confidence: float, sided: str) -> float:
+    """Upper confidence limit for a binomial proportion under the chosen
+    convention. ``sided="two"`` is the upper endpoint of the central
+    two-sided interval — the convention :func:`validate_pfa` verdicts use;
+    ``sided="one"`` is the one-sided upper bound."""
+    if exceedances >= n:
+        return 1.0
+    alpha = 1.0 - confidence
+    q = confidence if sided == "one" else 1.0 - alpha / 2.0
+    return float(stats.beta.ppf(q, exceedances + 1, n - exceedances))
+
+
+@dataclass(frozen=True)
+class PfaPlan:
+    """Sample-size plan for certifying a PFA target on fresh H0 cases.
+
+    Planning answers two questions before any data is collected: how many
+    independent held-out cases are needed at all (zero exceedances), and
+    how many exceedances a given sample can absorb while the upper
+    confidence limit still clears the target. The convention is part of
+    the plan: a one-sided upper bound certifies with fewer cases than the
+    two-sided limit cfar's validation verdicts use, so every output
+    carries :attr:`convention` — never plan with one and certify with the
+    other.
+    """
+
+    target_pfa: float
+    confidence: float
+    sided: str
+    """``"two"`` (cfar verdict convention) or ``"one"`` (smaller n, NOT the
+    convention :func:`validate_pfa` verdicts use)."""
+    convention: str
+    """Human-readable label of the confidence convention, e.g. ``"two-sided
+    95% Clopper-Pearson upper limit (cfar verdict convention)"``."""
+    min_n_zero_exceedance: int
+    """Smallest n where zero exceedances certify the target under the chosen
+    convention (59 one-sided / 72 two-sided at target 0.05, 95%)."""
+    n: int | None = None
+    """The sample size this plan was queried for, if any."""
+    max_exceedances: int | None = None
+    """Largest exceedance count at :attr:`n` whose upper limit stays below
+    the target. None when even zero exceedances cannot certify (n too
+    small) or when no n was given."""
+    upper_bound_at_max: float | None = None
+    """Upper confidence limit at :attr:`max_exceedances` — the number that
+    actually crosses the target line, or None."""
+
+    def summary(self) -> str:
+        """Fixed-width ASCII summary of the plan."""
+        major = "=" * 64
+        lines = [
+            "CFAR PFA Planning",
+            major,
+            f"target PFA: {self.target_pfa:g}   confidence: {self.confidence:g}",
+            f"convention: {self.convention}",
+            (
+                f"zero-exceedance minimum: n = {self.min_n_zero_exceedance} "
+                "independent held-out cases"
+            ),
+        ]
+        if self.n is not None:
+            if self.max_exceedances is None:
+                lines.append(
+                    f"n = {self.n}: TOO SMALL — even zero exceedances cannot "
+                    f"certify {self.target_pfa:g} under this convention"
+                )
+            else:
+                lines.append(
+                    f"n = {self.n}: at most {self.max_exceedances} exceedance(s) "
+                    f"certify (upper limit {self.upper_bound_at_max:.4%})"
+                )
+        lines.append(major)
+        lines.append(
+            "Assumes independent Bernoulli cases and a threshold fixed "
+            "independently of the evaluation scores; clustered or sibling "
+            "queries violate the first assumption (declare the unit)."
+        )
+        return "\n".join(lines)
+
+
+def plan_pfa(
+    target_pfa: float,
+    *,
+    n: int | None = None,
+    confidence: float = 0.95,
+    sided: str = "two",
+) -> PfaPlan:
+    """Plan the held-out sample size needed to certify a PFA target.
+
+    Verdicts in :func:`validate_pfa` come from the upper endpoint of a
+    two-sided exact Clopper-Pearson interval, so ``sided="two"`` (the
+    default) is the convention that governs them: at target 0.05 / 95%
+    confidence, zero exceedances certify from n = 72, and n = 450 absorbs
+    at most 13. ``sided="one"`` gives the smaller one-sided bounds (n = 59;
+    14 at n = 450) — valid mathematics, but a verdict planned one-sided and
+    read two-sided is a false certification, which is why the convention is
+    stamped on every output.
+
+    Args:
+        target_pfa: the false-alarm budget to certify, in ``(0, 1)``.
+        n: optional planned held-out sample size; when given, the plan
+            reports the maximum exceedance count that still certifies.
+        confidence: confidence level, in ``(0, 1)`` (default 0.95).
+        sided: ``"two"`` (cfar verdict convention) or ``"one"``.
+
+    Returns:
+        :class:`PfaPlan` with the convention label, the zero-exceedance
+        minimum, and (when ``n`` is given) the exceedance allowance.
+
+    Raises:
+        ValidationError: invalid target, confidence, sidedness, or n.
+    """
+    if not isinstance(target_pfa, (int, float)) or not (0.0 < float(target_pfa) < 1.0):
+        raise ValidationError(f"target_pfa must lie in (0, 1), got {target_pfa!r}")
+    if not isinstance(confidence, (int, float)) or not (0.0 < float(confidence) < 1.0):
+        raise ValidationError(f"confidence must lie in (0, 1), got {confidence!r}")
+    if sided not in ("one", "two"):
+        raise ValidationError(
+            f"sided must be 'one' or 'two', got {sided!r} — the convention is "
+            "part of the plan and must be explicit"
+        )
+    if n is not None and (not isinstance(n, int) or n < 1):
+        raise ValidationError(f"n must be a positive integer, got {n!r}")
+    target = float(target_pfa)
+    conf = float(confidence)
+    alpha = 1.0 - conf
+    q = alpha if sided == "one" else alpha / 2.0
+    # Closed form for the zero-exceedance minimum, verified and adjusted
+    # against the exact limit: need 1 - q**(1/n) < target.
+    ratio = math.log(q) / math.log(1.0 - target)
+    min_n = max(1, int(math.floor(ratio)) + 1)
+    while _cp_upper(0, min_n, conf, sided) >= target:
+        min_n += 1
+    while min_n > 1 and _cp_upper(0, min_n - 1, conf, sided) < target:
+        min_n -= 1
+    max_x: int | None = None
+    bound_at_max: float | None = None
+    if n is not None:
+        if _cp_upper(0, n, conf, sided) < target:
+            lo, hi = 0, n  # invariant: upper(lo) < target
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _cp_upper(mid, n, conf, sided) < target:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            max_x = lo
+            bound_at_max = _cp_upper(max_x, n, conf, sided)
+    convention = (
+        f"{'one' if sided == 'one' else 'two'}-sided "
+        f"{conf:.0%} Clopper-Pearson upper limit "
+        + (
+            "(NOT the convention cfar validation verdicts use)"
+            if sided == "one"
+            else "(cfar verdict convention)"
+        )
+    )
+    return PfaPlan(
+        target_pfa=target,
+        confidence=conf,
+        sided=sided,
+        convention=convention,
+        min_n_zero_exceedance=min_n,
+        n=n,
+        max_exceedances=max_x,
+        upper_bound_at_max=bound_at_max,
+    )
 
 
 def _validate_heldout(scores: ArrayLike, route: str, n_min: int = _MIN_HELDOUT) -> np.ndarray:
@@ -832,3 +1018,457 @@ def _score_single(
     h0_scores = _run(h0_cases)
     h1_scores = _run(h1_cases) if h1_cases else None
     return h0_scores, h1_scores
+
+
+@dataclass(frozen=True)
+class SystemValidation:
+    """Held-out validation of the joint any-route false-alarm rate.
+
+    Per-route validation (:class:`RouteValidation`) checks each route in
+    isolation; this checks the event the system actually experiences:
+    does ANY route fire on a benign case? The joint event is a single
+    per-unit binomial, so the exact Clopper-Pearson limits need no
+    cross-route independence assumption — the dependence structure of
+    the scores is irrelevant to the count.
+    """
+
+    cfar_version: str
+    created_at: str
+    manifest_sha256: str
+    target_system_pfa: float
+    """The joint budget the any-route rate is certified against."""
+    unit: str
+    """``"case"`` or ``"cluster"`` — the independent unit the exact limits
+    apply to. A cluster unit aggregates every case sharing a cluster id:
+    the cluster exceeds when any of its cases triggers any route."""
+    n_units: int
+    n_exceedances: int
+    """Units where at least one route exceeded its threshold."""
+    realized_system_pfa: float
+    cp_low: float
+    cp_high: float
+    binomial_pvalue: float
+    verdict: str
+    """Same taxonomy as per-route validation: ``over_budget`` /
+    ``conservative`` / ``inconclusive`` — from the exact limits of the
+    joint event."""
+    union_bound_budget: float
+    """Sum of the per-route target PFAs — the joint budget the union bound
+    guarantees under ANY dependence structure. A system target below
+    this is not delivered by per-route calibration alone; a target at or
+    above it is covered before any independence assumption."""
+    per_route_exceedances: dict[str, int]
+    """Case-level exceedance count per route — descriptive context only;
+    the verdict comes from the joint event, not from these."""
+    identity_checked: bool
+    unverified_routes: list[str] = field(default_factory=list)
+    contaminated: bool | None = None
+    """True: held-out data overlaps the calibration split (only possible
+    with ``allow_overlap=True``). False: checked, zero overlap. None:
+    not establishable (raw scores without an exact match, or incomplete
+    hash coverage)."""
+
+    def summary(self) -> str:
+        """Fixed-width ASCII summary of the system-level validation."""
+        major = "=" * 64
+        lines = [
+            f"CFAR System-level Held-out Validation (cfar v{self.cfar_version})",
+            major,
+            f"manifest sha256 (first 16 of 64): {self.manifest_sha256[:16]}",
+            f"system target PFA: {self.target_system_pfa:g}   unit: {self.unit}",
+            (
+                f"any-route exceedances: {self.n_exceedances} / {self.n_units} "
+                f"(realized {self.realized_system_pfa:.4f})"
+            ),
+            (
+                f"CP 95%: [{self.cp_low:.4f}, {self.cp_high:.4f}]   "
+                f"verdict: {self.verdict}"
+            ),
+            f"union-bound budget (sum of per-route targets): "
+            f"{self.union_bound_budget:g}",
+        ]
+        if self.target_system_pfa < self.union_bound_budget:
+            lines.append(
+                "  per-route targets sum ABOVE the system target: "
+                "per-route calibration alone does not deliver this budget."
+            )
+        else:
+            lines.append(
+                "  the union bound covers the system target (no "
+                "independence assumption needed for the budget)."
+            )
+        per_route = ", ".join(
+            f"{route}={count}"
+            for route, count in sorted(self.per_route_exceedances.items())
+        )
+        lines.append(f"per-route case-level exceedances (descriptive): {per_route}")
+        lines.append(major)
+        if self.contaminated is True:
+            lines.append(
+                "CONTAMINATED: held-out data overlaps the calibration "
+                "split; verdicts are descriptive only."
+            )
+        elif self.contaminated is None:
+            lines.append(
+                "contamination NOT ESTABLISHED: overlap could not be fully "
+                "checked (raw scores or incomplete hash coverage)."
+            )
+        else:
+            lines.append(
+                "no overlap with the calibration split (complete hash "
+                "coverage, zero matches)."
+            )
+        if self.identity_checked:
+            lines.append(
+                "scorer identity verified against the manifest (recorded routes)."
+            )
+        else:
+            lines.append(
+                "scorer identity NOT verified: supply scorer_identity=/prompts= "
+                "covering what the manifest recorded."
+            )
+        if self.unverified_routes:
+            lines.append(
+                "no identity recorded for: " + ", ".join(self.unverified_routes)
+                + " — unverifiable by construction."
+            )
+        lines.append(
+            "The any-route event is a single per-unit binomial: exact "
+            "limits, no cross-route independence assumption. Clustered "
+            "queries violate the per-unit independence the limits assume "
+            "— declare the unit (cluster_ids=) or do not treat the limits "
+            "as guarantees."
+        )
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        """Plain (JSON-ready) dictionary representation."""
+        return {
+            "cfar_version": self.cfar_version,
+            "created_at": self.created_at,
+            "manifest_sha256": self.manifest_sha256,
+            "target_system_pfa": self.target_system_pfa,
+            "unit": self.unit,
+            "n_units": self.n_units,
+            "n_exceedances": self.n_exceedances,
+            "realized_system_pfa": self.realized_system_pfa,
+            "cp_low": self.cp_low,
+            "cp_high": self.cp_high,
+            "binomial_pvalue": self.binomial_pvalue,
+            "verdict": self.verdict,
+            "union_bound_budget": self.union_bound_budget,
+            "per_route_exceedances": dict(self.per_route_exceedances),
+            "identity_checked": self.identity_checked,
+            "unverified_routes": list(self.unverified_routes),
+            "contaminated": self.contaminated,
+        }
+
+    def save(self, path: str | Path) -> Path:
+        """Serialize the report to a JSON file and return its path."""
+        target = Path(path)
+        if target.parent and not target.parent.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> "SystemValidation":
+        """Load a system validation report from a JSON file."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise ValidationError(
+                f"cannot read system validation report {str(path)!r}: {exc}"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise ValidationError(
+                f"system validation report {str(path)!r} is not valid JSON: {exc}"
+            ) from exc
+        return cls(
+            cfar_version=str(data["cfar_version"]),
+            created_at=str(data["created_at"]),
+            manifest_sha256=str(data["manifest_sha256"]),
+            target_system_pfa=float(data["target_system_pfa"]),
+            unit=str(data["unit"]),
+            n_units=int(data["n_units"]),
+            n_exceedances=int(data["n_exceedances"]),
+            realized_system_pfa=float(data["realized_system_pfa"]),
+            cp_low=float(data["cp_low"]),
+            cp_high=float(data["cp_high"]),
+            binomial_pvalue=float(data["binomial_pvalue"]),
+            verdict=str(data["verdict"]),
+            union_bound_budget=float(data["union_bound_budget"]),
+            per_route_exceedances={
+                str(k): int(v) for k, v in data["per_route_exceedances"].items()
+            },
+            identity_checked=bool(data["identity_checked"]),
+            unverified_routes=[str(r) for r in data.get("unverified_routes", [])],
+            contaminated=(
+                None if data.get("contaminated") is None
+                else bool(data["contaminated"])
+            ),
+        )
+
+
+def _resolve_system_target(
+    manifest: CalibrationManifest, target_system_pfa: float | None
+) -> float:
+    if target_system_pfa is not None:
+        if (
+            not isinstance(target_system_pfa, (int, float))
+            or not 0.0 < float(target_system_pfa) < 1.0
+        ):
+            raise ValidationError(
+                f"target_system_pfa must lie in (0, 1), got {target_system_pfa!r}"
+            )
+        return float(target_system_pfa)
+    if manifest.system_pfa_budget is not None:
+        return float(manifest.system_pfa_budget)
+    raise ValidationError(
+        "system validation needs an explicit joint budget: pass "
+        "target_system_pfa=, or calibrate with system_pfa= so the "
+        "manifest carries one"
+    )
+
+
+def _validate_cluster_ids(cluster_ids: object, n: int) -> "np.ndarray | None":
+    if cluster_ids is None:
+        return None
+    ids = np.asarray(cluster_ids)
+    if ids.ndim != 1 or ids.size != n:
+        raise ValidationError(
+            f"cluster_ids must be a 1-D array with one id per held-out "
+            f"case ({n} cases), got shape {ids.shape}"
+        )
+    return ids
+
+
+def _system_validation_core(
+    manifest: CalibrationManifest,
+    heldout: Mapping[str, np.ndarray],
+    target: float,
+    cluster_ids: "np.ndarray | None",
+) -> SystemValidation:
+    """Count the joint any-route event and certify it with exact limits."""
+    thresholds = {
+        route: float(artifact.threshold)
+        for route, artifact in manifest.routes.items()
+    }
+    n = next(iter(heldout.values())).size
+    if n < _MIN_HELDOUT:
+        raise ValidationError(
+            f"system validation needs at least {_MIN_HELDOUT} held-out "
+            f"cases, got {n}"
+        )
+    any_event = np.zeros(n, dtype=bool)
+    per_route: dict[str, int] = {}
+    for route, scores in heldout.items():
+        hits = scores > thresholds[route]
+        per_route[route] = int(hits.sum())
+        any_event |= hits
+    if cluster_ids is None:
+        unit = "case"
+        n_units = n
+        k = int(any_event.sum())
+    else:
+        # a cluster exceeds when any of its cases triggers any route;
+        # case-level exact limits are refused when clusters are declared
+        unit = "cluster"
+        order = np.argsort(cluster_ids, kind="stable")
+        sorted_ids = np.asarray(cluster_ids)[order]
+        sorted_events = any_event[order]
+        boundaries = np.flatnonzero(np.diff(sorted_ids)) + 1
+        groups = np.split(sorted_events, boundaries)
+        n_units = len(groups)
+        k = sum(1 for group in groups if bool(group.any()))
+    realized = k / n_units
+    cp_low, cp_high = _clopper_pearson(k, n_units)
+    pvalue = float(stats.binomtest(k, n_units, target).pvalue)
+    union_bound = float(
+        sum(float(artifact.target_pfa) for artifact in manifest.routes.values())
+    )
+    return SystemValidation(
+        cfar_version=__version__,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        manifest_sha256=manifest.canonical_sha256(),
+        target_system_pfa=float(target),
+        unit=unit,
+        n_units=int(n_units),
+        n_exceedances=int(k),
+        realized_system_pfa=realized,
+        cp_low=cp_low,
+        cp_high=cp_high,
+        binomial_pvalue=pvalue,
+        verdict=_verdict(cp_low, cp_high, float(target)),
+        union_bound_budget=union_bound,
+        per_route_exceedances=per_route,
+        identity_checked=False,
+        unverified_routes=sorted(
+            route for route, artifact in manifest.routes.items() if not artifact.scorer
+        ),
+        contaminated=None,
+    )
+
+
+def validate_system_pfa(
+    manifest: CalibrationManifest,
+    heldout_h0_scores: Mapping[str, ArrayLike],
+    *,
+    target_system_pfa: float | None = None,
+    cluster_ids: ArrayLike | None = None,
+    allow_overlap: bool = False,
+) -> SystemValidation:
+    """Validate the joint any-route false-alarm rate on fresh held-out H0.
+
+    Per-route validation (:func:`validate_pfa`) checks each route in
+    isolation; this checks the event the user experiences: does ANY route
+    fire on a benign case? The joint event is a single per-case binomial,
+    so the exact Clopper-Pearson limits need no cross-route independence
+    assumption. The union-bound budget (sum of per-route targets) is
+    reported next to the target: it is what per-route calibration delivers
+    under any dependence structure — a system target below it is not
+    covered without joint tuning.
+
+    Args:
+        manifest: the calibration to validate (frozen thresholds).
+        heldout_h0_scores: mapping of route name to a fresh, independent
+            benign sample. Every calibrated route must be present and all
+            arrays must cover the SAME cases, aligned by index — the
+            any-route event is per-case.
+        target_system_pfa: the joint budget; defaults to the manifest's
+            ``system_pfa`` when it was calibrated with one, and is
+            required otherwise.
+        cluster_ids: optional 1-D array with one cluster id per held-out
+            case. When given, the independent unit becomes the cluster (a
+            cluster exceeds when any of its cases triggers any route) —
+            for sibling/clustered queries, case-level exact limits are
+            refused in favor of cluster-level ones.
+        allow_overlap: when True, proceed even if a held-out sample IS the
+            calibration sample (order-invariant exact match); the report
+            is stamped ``contaminated=True`` and the verdicts are
+            descriptive only.
+
+    Returns:
+        :class:`SystemValidation` bound to the manifest via its canonical
+        SHA-256.
+
+    Raises:
+        ValidationError: unknown or missing routes, mismatched sample
+            sizes, invalid scores or budget, or an identical held-out /
+            calibration sample without ``allow_overlap=True``.
+    """
+    if not isinstance(heldout_h0_scores, Mapping) or not heldout_h0_scores:
+        raise ValidationError(
+            "heldout_h0_scores must be a non-empty mapping of route name "
+            "to score array"
+        )
+    _require_full_coverage(manifest, heldout_h0_scores)
+    heldout = {
+        route: _validate_heldout(scores, route)
+        for route, scores in heldout_h0_scores.items()
+    }
+    sizes = {int(arr.size) for arr in heldout.values()}
+    if len(sizes) != 1:
+        detail = ", ".join(f"{route}={arr.size}" for route, arr in heldout.items())
+        raise ValidationError(
+            "system validation scores every route over the SAME held-out "
+            f"cases (aligned by index); got mismatched sizes: {detail}"
+        )
+    n = sizes.pop()
+    target = _resolve_system_target(manifest, target_system_pfa)
+    ids = _validate_cluster_ids(cluster_ids, n)
+    any_identical = False
+    for route, artifact in manifest.routes.items():
+        stored = artifact.h0_sample
+        if stored is not None and _identical_multiset(
+            heldout[route], np.asarray(stored, dtype=np.float64)
+        ):
+            any_identical = True
+    if any_identical and not allow_overlap:
+        raise ValidationError(
+            "a held-out H0 sample IS that route's calibration sample "
+            "(order-invariant exact match) — in-sample evaluation is not "
+            "validation. Pass allow_overlap=True to proceed with a "
+            "contaminated report."
+        )
+    report = _system_validation_core(manifest, heldout, target, ids)
+    if any_identical:
+        report = replace(report, contaminated=True)
+    return report
+
+
+def validate_system_from_texts(
+    manifest: CalibrationManifest,
+    scorers: "ScoreFn | Mapping[str, ScoreFn]",  # noqa: F821
+    heldout_h0_texts: Sequence[str],
+    *,
+    target_system_pfa: float | None = None,
+    cluster_ids: ArrayLike | None = None,
+    prompts: Mapping[str, str] | None = None,
+    scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
+    allow_overlap: bool = False,
+) -> SystemValidation:
+    """Validate the joint any-route rate on a shared held-out H0 text stream.
+
+    Every route's scorer scores the SAME benign texts (one shared stream,
+    not per-route datasets); a case exceeds when any route fires. Split
+    protection is the manifest-wide hash union, exactly as in
+    :func:`validate_from_texts` — any held-out case that was part of the
+    calibration split (any route, either partition) refuses. Verifies the
+    recorded scorer identity and prompt hash when ``scorer_identity=`` /
+    ``prompts=`` cover them.
+    """
+    from cfar.harness import _resolve_scorers, _score_datasets, _validate_texts
+
+    if not isinstance(heldout_h0_texts, Sequence) or isinstance(heldout_h0_texts, (str, bytes)):
+        raise ValidationError(
+            "heldout_h0_texts must be a sequence of benign texts shared by "
+            "every route"
+        )
+    h0_map, _ = _validate_texts(
+        {route: list(heldout_h0_texts) for route in manifest.routes}, None
+    )
+    route_fns = _resolve_scorers(scorers, h0_map)
+    recorded_union, coverage_complete = _recorded_hash_union(manifest)
+    heldout_union = _heldout_hash_union(h0_map, None)
+    total_overlap = sum((recorded_union & heldout_union).values())
+    _overlap_refusal(total_overlap, allow_overlap)
+    heldout, _ = _score_datasets(route_fns, h0_map, None, name="system-validator")
+    expected_identity: dict[str, dict[str, str]] = {}
+    if scorer_identity is not None:
+        for route, entries in scorer_identity.items():
+            expected_identity.setdefault(route, {}).update(entries)
+    if prompts is not None:
+        import hashlib as _hashlib
+
+        for route, prompt in prompts.items():
+            digest = _hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            expected_identity.setdefault(route, {})["prompt_sha256"] = digest
+            recorded_prompt = (
+                manifest.routes[route].prompt
+                if route in manifest.routes
+                else None
+            )
+            if recorded_prompt is not None and recorded_prompt != prompt:
+                raise ValidationError(
+                    f"route {route!r}: the supplied prompt differs from the "
+                    "recorded calibration prompt — this validation would "
+                    "evaluate a different scorer."
+                )
+    identity_checked, unverified = _check_identity(manifest, expected_identity)
+    target = _resolve_system_target(manifest, target_system_pfa)
+    ids = _validate_cluster_ids(cluster_ids, len(heldout_h0_texts))
+    report = _system_validation_core(manifest, heldout, target, ids)
+    contaminated: bool | None
+    if total_overlap > 0:
+        contaminated = True
+    elif not coverage_complete:
+        contaminated = None
+    else:
+        contaminated = False
+    return replace(
+        report,
+        identity_checked=identity_checked,
+        unverified_routes=unverified,
+        contaminated=contaminated,
+    )

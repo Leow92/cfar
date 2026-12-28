@@ -441,6 +441,8 @@ class MultiRouteCalibrator:
         scorer_identity: Mapping[str, Mapping[str, str]] | None = None,
         h0_case_hashes: Mapping[str, Sequence[str]] | None = None,
         h1_case_hashes: Mapping[str, Sequence[str]] | None = None,
+        score_semantics: Mapping[str, str] | str | None = None,
+        decision_scope: str | None = None,
     ) -> CalibrationEvidence:
         """Calibrate every route and return auditable :class:`CalibrationEvidence`.
 
@@ -466,6 +468,15 @@ class MultiRouteCalibrator:
                 overlaps the calibration split. Hashes detect exact-case
                 overlap only — not near-duplicates — and are not
                 anonymization.
+            score_semantics: optional score contract behind the scores
+                — a single string applied to every route, or a mapping
+                of route name to string (e.g. ``"normalized_choice"``,
+                ``"raw_logodds"``, ``"cosine"``). Recorded per route;
+                thresholds are NOT transferable across semantics.
+            decision_scope: optional decision object these thresholds
+                apply to (e.g. ``"first_action_original_query"``);
+                recorded on the manifest. Stateful reuse requires a
+                state-aware scorer and recalibration.
 
         Returns:
             :class:`CalibrationEvidence` with thresholds, advisories, manifest,
@@ -524,6 +535,40 @@ class MultiRouteCalibrator:
                             f"scorer_identity for route {route!r} key {key!r} "
                             "must be a non-empty string"
                         )
+        if score_semantics is not None:
+            if isinstance(score_semantics, str):
+                if not score_semantics.strip():
+                    raise ValidationError(
+                        "score_semantics must be a non-empty string"
+                    )
+                semantics_in = {route: score_semantics for route in h0_scores}
+            elif isinstance(score_semantics, Mapping):
+                unknown = sorted(set(score_semantics) - set(h0_scores))
+                if unknown:
+                    raise ValidationError(
+                        "score_semantics contains routes absent from "
+                        f"h0_scores: {unknown}"
+                    )
+                for route, value in score_semantics.items():
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValidationError(
+                            f"score_semantics for route {route!r} must be "
+                            "a non-empty string"
+                        )
+                semantics_in = {
+                    route: str(v) for route, v in score_semantics.items()
+                }
+            else:
+                raise ValidationError(
+                    "score_semantics must be a string or a mapping of "
+                    "route name to string"
+                )
+        else:
+            semantics_in = {}
+        if decision_scope is not None and (
+            not isinstance(decision_scope, str) or not decision_scope.strip()
+        ):
+            raise ValidationError("decision_scope must be a non-empty string")
         def _ingest_case_hashes(
             case_hashes: object, scores: Mapping[str, ArrayLike], label: str
         ) -> dict[str, list[str]]:
@@ -651,6 +696,9 @@ class MultiRouteCalibrator:
                 actual_tail_fraction=result.actual_tail_fraction,
                 tail_fallback_used=result.tail_fallback_used,
                 scorer=identity,
+                score_semantics=(
+                    None if not semantics_in else semantics_in.get(route)
+                ),
                 h0_sample=[float(v) for v in h0_arr],
                 h1_sample=None if h1_arr is None else [float(v) for v in h1_arr],
                 n_h1_samples=0 if h1_arr is None else int(h1_arr.size),
@@ -669,6 +717,7 @@ class MultiRouteCalibrator:
             cfar_version=__version__,
             created_at=datetime.now(timezone.utc).isoformat(),
             system_pfa_budget=self._system_pfa,
+            decision_scope=decision_scope,
             routes=artifacts,
         )
         return CalibrationEvidence(

@@ -1,6 +1,6 @@
 # cfar — Implementation Status
 
-> Last updated: **2026-12-22** · Package version: **0.5.1** · Overall status: **calibration + held-out validation implemented and tested (215 tests green); validator validated by exact enumeration — see Verification**
+> Last updated: **2026-12-23** · Package version: **0.6.0** · Overall status: **calibration, held-out + system-level validation, explicit multi-route decisions, planning, and paired comparison implemented and tested (289 tests green); validator validated by exact enumeration — see Verification**
 
 Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist) · [Verification](#last-verification-run) · [Known limitations](#known-limitations--backlog) · [Changelog](#changelog) · [Maintaining this file](#maintaining-this-file)
 
@@ -10,10 +10,10 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 
 | Item | Value |
 |---|---|
-| Version | 0.5.1 |
+| Version | 0.6.0 |
 | Python | >= 3.10 (verified on 3.14.7) |
 | Runtime dependencies | `numpy>=1.24.0`, `scipy>=1.10.0` — nothing else |
-| Test suite | **215 / 215 passing** (`pytest -v`, ~10 s) |
+| Test suite | **289 / 289 passing** (`pytest -v`, ~12 s) |
 | Packaging | `pip install -e .` verified (src layout, PEP 561 `py.typed`) |
 | Real-model validation | 2 open-source decision models on real data — see [Verification](#last-verification-run) |
 | License | Apache-2.0 |
@@ -27,16 +27,17 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 |---|---|---|
 | `src/cfar/exceptions.py` | done | `CFARError`, `ValidationError`, `CalibrationError` |
 | `src/cfar/adapters.py` | done | `from_logits`, `from_cosine`, `from_logprobs` — bounded `[0,1]` float64, NaN-rejecting |
-| `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget — macro and pooled micro recall, Wilson CI on micro; uncalibratable candidates recorded as `ScorerFailure` instead of aborting), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt + scorer identity recorded per route) |
+| `src/cfar/harness.py` | done | `ScoreFn` contract, `calibrate_from_texts` (texts → scores → calibration in one call), `compare_scorers` + `PairedRecallTest` + `paired_recall_test` (exact McNemar on discordant units, cluster-aware via `cluster_ids=`, paired bootstrap CI on the recall difference; `ScorerComparison.paired_recall()` convenience), `ScorerComparison` (candidate ranking by H1 recall at fixed PFA budget — macro and pooled micro recall, Wilson CI on micro; uncalibratable candidates recorded as `ScorerFailure` instead of aborting), `calibrate_from_dataset` / `compare_scorers_on_dataset` (labeled datasets in, H0/H1 partitioned by label, prompt + scorer identity recorded per route) |
 | `src/cfar/dataset.py` | done | `DatasetRecord` (frozen dataclass), `validate_dataset`, `load_dataset` — dependency-free `{"case", "label"}` schema validation |
 | `src/cfar/estimators.py` | done | `estimate_threshold` + `EstimationResult`; `empirical`, `beta_montecarlo`, `evt_montecarlo` (default); PWM GPD bootstrap CI; `reference_pfa` (renamed from `simulated_pfa`, alias kept); explicit empirical fallback for thin tails; the 0.80-quantile tail fallback is recorded (`requested_tail_fraction`, `actual_tail_fraction`, `tail_fallback_used`) and never silent; `tail_extrapolated` means the target quantile lies in the modeled tail (Beta: beyond the sample), `model_based` records model usage separately |
-| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes) |
+| `src/cfar/decision.py` | done | `RouteDecision` + `decide_route` (explicit multi-route decision states: `correct_accept` / `wrong_accept` / `accept` / `abstain_zero` / `abstain_multiple` / `uncalibrated_route` / `invalid_identity`; policies `exactly_one` default, `top_one` with tie-abstain), `DecisionReport` + `summarize_decisions` (coverage, accepted precision, wrong-acceptance, abstention, conflict, zero-activation rates; graded metrics withheld for ungraded batches) |
+| `src/cfar/manifest.py` | done | `RouteArtifact`, `CalibrationManifest` (JSON save/load; pre-0.4 `simulated_pfa` key accepted), `verify_identity(expected, strict=)` (partial by default; strict requires full route + key coverage), `GateReport` + `RuntimeGate.evaluate_detailed` / `evaluate(strict=True)` (fail-open guard; strict also rejects unknown routes); `RuntimeGate.decide()` (explicit decision taxonomy, configurable policy, `identity_verified=` flag); `score_semantics` per route + `decision_scope` on the manifest (score contract recorded, legacy manifests default `None`) |
 | `src/cfar/calibrator.py` | done | `MultiRouteCalibrator` (Šidák FWER), `ThresholdCalibrator`, `CalibrationEvidence` (summary / manifest / HTML+SVG report; prompt hashed by default — full 64-char digest — raw prompt opt-in via `include_prompt=True`); `scorer_identity=` recorded per route with automatic, conflict-checked `prompt_sha256`; mandatory advisory when the tail fallback engages |
 | `src/cfar/monitor.py` | done | `DriftMonitor`, `DriftReport` (two-sample KS + Wasserstein against the stored raw H0 sample; legacy fingerprint-only manifests report distances only — `ks_pvalue is None`, no alarm) |
-| `src/cfar/validation.py` | done | `validate_pfa` / `validate_from_texts` / `validate_from_dataset` — held-out PFA with exact Clopper-Pearson 95% limits and verdicts (`over_budget` / `conservative` / `inconclusive`; no global "validated" claim); split protection (multiset full-SHA-256 case-hash overlap refusal, order-invariant identical-sample detection at the scores level, `contaminated=None` when uncheckable); identity binding (manifest canonical SHA-256, recorded identity + prompt hash verified when supplied); `ValidationReport` JSON save/load |
+| `src/cfar/validation.py` | done | `validate_pfa` / `validate_from_texts` / `validate_from_dataset` — held-out PFA with exact Clopper-Pearson 95% limits and verdicts (`over_budget` / `conservative` / `inconclusive`; no global "validated" claim); split protection (multiset full-SHA-256 case-hash overlap refusal, order-invariant identical-sample detection at the scores level, `contaminated=None` when uncheckable); identity binding (manifest canonical SHA-256, recorded identity + prompt hash verified when supplied); `ValidationReport` JSON save/load; `plan_pfa` (sample-size planning, one/two-sided convention stamped on every output); `validate_system_pfa` / `validate_system_from_texts` (joint any-rate event as a single per-unit binomial, union-bound budget reported, cluster units via `cluster_ids=`); `SystemValidation` JSON save/load |
 | `src/cfar/__main__.py` | done | `python -m cfar --help` / `--version` — terminal usage map (three entry levels) for humans and AI agents |
 | `src/cfar/__init__.py` | done | Public API re-exports, `__version__` |
-| `tests/` (7 files) | done | 215 tests: adapters, estimators, calibrator/gate, monitor, harness, dataset, validation |
+| `tests/` (9 files) | done | 289 tests: adapters, estimators, calibrator/gate, decision, monitor, harness, dataset, validation |
 | `examples/` (8 demos) | done | Real-model integration demos: LLM logit router (Qwen2.5-0.5B-Instruct) + embedding semantic router (all-MiniLM-L6-v2) on real data (Dolly-15k / GSM8K / SQuAD); `email_bills.py` — zero-dependency end-to-end walkthrough; bank orchestrator suite — `bank_orchestrator.py` (multi-tool routing, Jinja2 prompt, near-miss negatives, drift), `bank_orchestrator_models.py` (real-model comparison: d3-edge vs mistral-small-latest vs keyword), `bank_three_levels.py` (same task at all three entry levels, verifies identical gammas) |
 | `pyproject.toml` | done | Metadata, deps, `pythonpath=["src"]` for pytest |
 | `README.md` | done | Usage-first README: three entry levels (raw scores / texts + scorer / labeled dataset) with the naming rule, quickstart, harness/dataset/schema/estimator references, scorer-channel quality table, PRD material (why / non-goals) demoted to reference sections |
@@ -116,13 +117,45 @@ Quick links: [Modules](#module-status) · [Feature checklist](#feature-checklist
 - [x] `ValidationReport.summary() / to_dict() / save() / load()` — JSON audit trail bound to the exact calibration
 - [x] Validator validated: oracle-threshold control (false `over_budget` ~ nominal 2.5%), deliberate-overlap and wrong-identity controls, full sweep grid with MC uncertainty — `examples/heldout_validation_study.py`
 
+### Planning (0.6.0)
+- [x] `plan_pfa(target_pfa, *, n=, confidence=0.95, sided="two")` — zero-exceedance minimum n and max allowable exceedances at a planned n, exact Clopper-Pearson under the chosen convention
+- [x] Convention is a field, not a footnote: `sided="two"` matches the validation verdicts (n=72 at 5%/95%; 13 at n=450); `sided="one"` gives the smaller bounds (59; 14) and is labeled "NOT the convention cfar verdicts use" — planning one-sided and certifying two-sided is a false certification
+- [x] Anchors pinned by tests against `scipy.stats.beta` and against `_clopper_pearson` itself; independence + frozen-threshold assumptions stated in every summary
+
+### System-level validation (0.6.0)
+- [x] `validate_system_pfa(manifest, heldout_h0_scores, *, target_system_pfa=, cluster_ids=, allow_overlap=)` — certifies the joint any-route event: a single per-unit binomial, so exact CP limits need no cross-route independence assumption
+- [x] `validate_system_from_texts(manifest, scorers, shared_h0_texts, ...)` — one shared benign stream scored by every route; manifest-wide hash-union split protection and identity verification as in `validate_from_texts`
+- [x] Union-bound budget (sum of per-route targets) reported next to the target; the summary states when per-route calibration alone does not deliver the system budget
+- [x] Cluster units: `cluster_ids=` declares the independent unit; a cluster exceeds when any of its cases fires; case-level certification with declared clusters is refused, not silently run
+- [x] Target resolution: explicit `target_system_pfa=` > manifest `system_pfa` budget > refusal; raw-score level keeps the `contaminated=None` semantics (exact-sample match refuses / `allow_overlap=True` stamps `True`)
+
+### Multi-route decisions (0.6.0)
+- [x] `RuntimeGate.decide(scores, true_route=, *, policy="exactly_one", identity_verified=)` — explicit states: `correct_accept` / `wrong_accept` / `accept` (ungraded) / `abstain_zero` / `abstain_multiple` / `uncalibrated_route` / `invalid_identity`
+- [x] State precedence: `invalid_identity` > `uncalibrated_route` > activation states; unknown routes scored, calibrated routes unscored, and invalid scores all classify as `uncalibrated_route` (fail-closed, same philosophy as the strict gate); triggered routes are reported even for uncertifiable decisions
+- [x] Policies: `exactly_one` (default — multiple activations abstain, never false-execute) and `top_one` (resolve to the highest score; a tie at the top abstains)
+- [x] `summarize_decisions(decisions)` — `DecisionReport` with per-state counts, coverage, accepted precision, wrong-acceptance rate (graded batches only), abstention / conflict / zero-activation rates; a single ungraded `accept` withholds the graded metrics instead of mixing production traffic with evaluation truth
+
+### Paired comparison (0.6.0)
+- [x] `paired_recall_test(evidence_a, evidence_b, *, cluster_ids=, n_bootstrap=, random_state=)` — exact McNemar (binomial test on discordant units) + percentile bootstrap CI on the recall difference; no discordant units reports `mcnemar_pvalue=None` ("nothing to test", not evidence of equality)
+- [x] Cluster-aware: `cluster_ids=` (per route, aligned with that route's H1 cases) makes the unit the cluster (recalled when any of its cases fires); case-level exact tests on declared clusters are refused; coverage and length validated
+- [x] `ScorerComparison.paired_recall()` — the decisive test between the two best candidates, named from the ranking; unpaired evidences (different routes or sizes) refuse
+
+### Score contract (0.6.0)
+- [x] `calibrate(..., score_semantics=)` — per-route string or mapping (e.g. `"normalized_choice"`, `"raw_logodds"`, `"cosine"`); recorded on `RouteArtifact`, round-tripped, legacy manifests default `None`; thresholds are not transferable across semantics
+- [x] `calibrate(..., decision_scope=)` — manifest-level decision object (e.g. `"first_action_original_query"`); stateful reuse requires a state-aware scorer and recalibration
+- [x] Both threaded through `calibrate_from_texts` / `calibrate_from_dataset`
+
 ---
 
 ## Last verification run
 
 | Check | Result |
 |---|---|
-| `pytest -v` | **215 passed, 0 failed, 0 warnings** (~10 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| `pytest -v` | **289 passed, 0 failed, 0 warnings** (~12 s, Python 3.14.7 / numpy 2.5.4 / scipy 1.18.1) |
+| Planning anchors (0.6.0) | `plan_pfa(0.05)`: two-sided min n = 72, one-sided 59; at n=450 max exceedances 13 (upper 4.8894%) two-sided / 14 (4.8210%) one-sided — all reproduce `scipy.stats.beta.ppf` exactly and the two-sided bound equals `_clopper_pearson(13, 450)[1]`, i.e. the same limit the verdicts use |
+| Decision taxonomy (0.6.0) | all seven states exercised: graded/ungraded accepts, both abstentions, both policies (incl. tie-at-top abstention), unknown/unscored/invalid routes → `uncalibrated_route`, `identity_verified=False` → `invalid_identity`; joint metrics verified by hand-counted batches |
+| System validation (0.6.0) | any-route counts match manual computation; cluster aggregation (50 clusters of 4) matches per-cluster any-event; union bound equals the sum of per-route targets; identical-sample refusal + `allow_overlap=True` contamination; hash-union refusal on a reused calibration text; identity mismatch refuses |
+| Paired comparison (0.6.0) | separated candidates (only_a=83, only_b=0) → exact McNemar p < 0.05, bootstrap CI [+0.61, +0.78] excludes zero; identical scorers → no discordants, p=None with the honest wording; cluster unit (30 clusters) aggregates correctly; unpaired evidences refuse |
 | `pip install -e .` | OK — metadata + src layout valid |
 | EVT accuracy (logit-normal, PFA 0.05) | γ = 0.838 vs analytic 0.8382; reference PFA = 0.050 (on the fitted model — not held-out validation) |
 | Empirical / beta accuracy (Beta(2,8), PFA 0.05) | threshold within tolerance of `beta.ppf(0.95)`; reference PFA ≈ 0.05 |
@@ -161,20 +194,33 @@ labels by dataset provenance; `system_pfa = 0.05` (Šidák → 2.53% per route).
 - [x] Initial commit created (v0.1.0: package + tests + examples)
 - [x] Held-out PFA validation (0.5.0): `cfar.validation` — exact Clopper-Pearson verdicts, oracle-controlled; the study quantifies the small-n swing (realized PFA [0.015, 0.185] at n_cal=30 for a 5% target)
 - [x] Validation/test partition protection (0.5.0): multiset case-hash overlap refusal at the text/dataset levels, order-invariant identical-sample detection at the scores level
-- [ ] Paired comparison tests (McNemar / paired bootstrap) for `compare_scorers` — candidates share H1 texts, so overlapping Wilson CIs are inconclusive; a paired test is the decisive comparison (0.6.0)
+- [x] Paired comparison tests for `compare_scorers` (0.6.0): `paired_recall_test` / `ScorerComparison.paired_recall()` — exact McNemar on discordant units, cluster-aware via `cluster_ids=`, paired bootstrap CI on the recall difference
 - [ ] Sequential drift alarm budget — `DriftMonitor`'s `alpha` is per check; monitoring many routes or checking repeatedly inflates the family-wise alarm rate (0.6.0)
-- [ ] System-PFA validation on paired queries — the Šidák budget assumes independent per-route alarms; correlated scorers make it conservative, but the joint rate is not yet validated end-to-end (0.6.0)
-- [ ] Held-out verdicts are per-route per-check; a family-wise verdict procedure (Šidák-corrected validation) is not implemented (0.6.0)
+- [x] System-PFA validation (0.6.0): `validate_system_pfa` / `validate_system_from_texts` certify the joint any-route rate as a single per-unit binomial (no cross-route independence needed), with the union-bound budget reported and cluster units supported
+- [ ] Held-out verdicts are per-route per-check; a family-wise verdict procedure (Šidák-corrected validation) is not implemented — the joint any-route check (0.6.0) covers the system-level false-alarm question, not the family-wise flag rate across many separate checks
 - [ ] `beta_montecarlo` bootstrap CI uses the empirical quantile bootstrap (no per-resample Beta refit) — documented trade-off for speed
 - [ ] EVT bootstrap CI uses a semi-analytic mixture quantile (PWM refit) rather than a full MC per resample — documented trade-off for speed
 - [ ] KS p-values with fitted parameters are approximate (standard GOF caveat)
 - [ ] Example demos label routes by dataset provenance (heuristic ground truth, not per-query human annotation)
 - [ ] KB-route decision model in the demos is weak (embedding similarity to a single description); needs a stronger router (few-shot LLM, better descriptions, or a trained head) — cfar's audit quantifies the gap rather than hiding it
+- [ ] Cluster-aware inference is unit-redefinition only: cfar aggregates to a declared cluster unit and runs exact CP there; it does not detect clusters itself, and asymptotic cluster-robust variance methods are deliberately out of scope (exact finite-sample philosophy)
+- [ ] `decide()` states are runtime objects, not a persisted decision log — persist `RouteDecision` outputs yourself if you need an audit trail of production dispatches
 - [ ] Possible future work: ruff/mypy config, trusted publishing (PyPI), project-scoped API token
 
 ---
 
 ## Changelog
+
+### 0.6.0 — 2026-12-23
+The multi-route release: what six independently calibrated routes do *as a system* is now measurable, decidable, and plannable. Scope converged with an external reviewer after a contested triage: every "already implemented" claim was verified against source before being accepted, and the reviewer's statistical reference points were reproduced — exposing a convention trap this release closes (their one-sided 95% anchors — n=59, x≤14 at n=450 — are valid mathematics but do not govern cfar's two-sided verdicts, under which the answers are n=72 and x≤13).
+
+- **`plan_pfa`** — sample-size planning before data collection: zero-exceedance minimum n and max allowable exceedances at a planned n, with the confidence convention stamped on every output (`sided="two"` matches the verdicts; `sided="one"` is labeled as NOT the verdict convention). Planning one-sided and certifying two-sided is a false certification; the anchors (72/59; 13/14 at n=450) are pinned by tests against `scipy.stats.beta`.
+- **`validate_system_pfa` / `validate_system_from_texts`** — the joint any-route event ("does any route fire on a benign case?") certified as a single per-unit binomial: exact Clopper-Pearson limits with no cross-route independence assumption. The union-bound budget (sum of per-route targets) is reported next to the system target, and the summary states when per-route calibration alone does not deliver the budget. Cluster units via `cluster_ids=` (a cluster exceeds when any of its cases fires); case-level certification with declared clusters is refused. Texts level keeps the manifest-wide hash-union split protection and identity verification.
+- **`RuntimeGate.decide()` + `summarize_decisions`** — explicit multi-route decision states (`correct_accept` / `wrong_accept` / `accept` / `abstain_zero` / `abstain_multiple` / `uncalibrated_route` / `invalid_identity`) under a configurable policy (`exactly_one` default: multiple activations abstain, never false-execute; `top_one`: resolve to the top score, tie abstains). Uncertifiable decisions (unknown route scored, calibrated route unscored, invalid score, failed identity) are states, not silent passes. Joint metrics: coverage, accepted precision, wrong-acceptance, abstention, conflict, zero-activation rates — graded metrics withheld for ungraded batches.
+- **`paired_recall_test` / `ScorerComparison.paired_recall()`** — the decisive scorer comparison: exact McNemar on the discordant units + a percentile bootstrap CI on the recall difference, cluster-aware via `cluster_ids=` (case-level exact tests on declared clusters are refused). No discordant units reports `mcnemar_pvalue=None` with honest wording — indistinguishable is not equal.
+- **Score contract recorded** — `calibrate(..., score_semantics=)` per route (`"normalized_choice"`, `"raw_logodds"`, `"cosine"`, ...; thresholds are not transferable across semantics) and `calibrate(..., decision_scope=)` on the manifest (e.g. `"first_action_original_query"`; stateful reuse requires recalibration). Both round-trip; legacy manifests default `None`.
+- **Docs** — README gains: Planning, System-level validation, Multi-route decisions, Guarantees vs responsibilities (library guarantees vs operator jobs: semantic disjointness, unit definition, safety screening, everything downstream of the gate), and the cluster/sibling limitation (hash union catches literal reuse, not paraphrase families). New module `cfar.decision`.
+- +74 tests (289 total): planning anchors vs scipy, all seven decision states + both policies + hand-counted joint metrics, any-route counting + cluster aggregation + union bound + refusals, paired McNemar (separated / no-discordant / cluster / unpaired), score-contract round-trips and legacy defaults.
 
 ### 0.5.1 — 2026-12-22
 Review-response patch for 0.5.0: an external audit found the split-protection promise was not yet trustworthy. All six findings were verified with executable repros before fixing; every fix has a regression test.

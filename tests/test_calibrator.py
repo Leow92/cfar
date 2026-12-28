@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+
+import cfar
 import time
 
 import numpy as np
@@ -118,7 +120,7 @@ class TestMultiRouteCalibrator:
         loaded = CalibrationManifest.load(path)
         assert loaded == evidence.manifest
         raw = json.loads(path.read_text())
-        assert raw["cfar_version"] == "0.5.1"
+        assert raw["cfar_version"] == cfar.__version__
         assert raw["system_pfa_budget"] is None
         assert len(raw["routes"]["intent_router"]["h0_quantiles"]) == 101
 
@@ -494,3 +496,80 @@ class TestRuntimeGate:
             gate.evaluate(scores)
         average = (time.perf_counter() - start) / iterations
         assert average < 1e-4  # < 0.1 ms per evaluate() call
+
+class TestScoreContractFields:
+    """0.6.0: score_semantics + decision_scope recorded and round-tripped."""
+
+    def test_per_route_semantics_mapping(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(300, seed=1), "b": h0(300, seed=2)},
+            score_semantics={"a": "normalized_choice", "b": "cosine"},
+        )
+        assert evidence.manifest.routes["a"].score_semantics == "normalized_choice"
+        assert evidence.manifest.routes["b"].score_semantics == "cosine"
+
+    def test_string_semantics_broadcasts(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(300, seed=1)},
+            score_semantics="raw_logodds",
+        )
+        assert evidence.manifest.routes["a"].score_semantics == "raw_logodds"
+
+    def test_decision_scope_recorded(self):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(300, seed=1)},
+            decision_scope="first_action_original_query",
+        )
+        assert evidence.manifest.decision_scope == "first_action_original_query"
+
+    def test_json_roundtrip(self, tmp_path):
+        evidence = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"a": h0(300, seed=1)},
+            score_semantics="cosine",
+            decision_scope="first_action",
+        )
+        path = evidence.save_manifest(tmp_path / "m.json")
+        loaded = CalibrationManifest.load(path)
+        assert loaded.routes["a"].score_semantics == "cosine"
+        assert loaded.decision_scope == "first_action"
+
+    def test_legacy_manifest_defaults_none(self):
+        raw = {
+            "cfar_version": "0.5.1",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "system_pfa_budget": None,
+            "routes": {
+                "a": {
+                    "route": "a", "threshold": 0.5, "ci_low": 0.4,
+                    "ci_high": 0.6, "target_pfa": 0.05,
+                    "reference_pfa": 0.05, "method": "empirical",
+                    "n_samples": 10, "n_simulations": 0, "ks_pvalue": 1.0,
+                    "h1_recall": None, "h0_quantiles": [0.1] * 101,
+                    "tail_params": {},
+                }
+            },
+        }
+        manifest = CalibrationManifest.from_dict(raw)
+        assert manifest.decision_scope is None
+        assert manifest.routes["a"].score_semantics is None
+
+    def test_unknown_semantics_route_refuses(self):
+        with pytest.raises(ValidationError, match="absent from h0_scores"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                {"a": h0(300, seed=1)},
+                score_semantics={"ghost": "cosine"},
+            )
+
+    def test_empty_semantics_refuses(self):
+        with pytest.raises(ValidationError, match="non-empty"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                {"a": h0(300, seed=1)},
+                score_semantics="",
+            )
+
+    def test_empty_decision_scope_refuses(self):
+        with pytest.raises(ValidationError, match="non-empty"):
+            MultiRouteCalibrator(target_pfa=0.05).calibrate(
+                {"a": h0(300, seed=1)},
+                decision_scope="  ",
+            )

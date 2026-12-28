@@ -16,6 +16,7 @@ from cfar import (
     calibrate_from_texts,
     compare_scorers,
     compare_scorers_on_dataset,
+    paired_recall_test,
 )
 
 ROUTE = "bills"
@@ -580,3 +581,152 @@ class TestCompareScorers:
         )
         by_name = {r.name: r for r in comparison.rankings}
         assert by_name["bad"].n_advisories > by_name["good"].n_advisories
+
+
+class TestPairedRecall:
+    """0.6.0: paired, cluster-aware scorer comparison."""
+
+    def make_comparison(self, seed: int = 7):
+        rng = np.random.default_rng(seed)
+        h0 = {"r": [f"benign {i}" for i in range(300)]}
+        h1 = {"r": [f"signal {i}" for i in range(120)]}
+
+        def good(texts):
+            base = np.array(
+                [0.9 if t.startswith("signal") else 0.1 for t in texts]
+            )
+            return np.clip(base + rng.normal(0, 0.05, len(texts)), 0.0, 1.0)
+
+        def weak(texts):
+            base = np.array(
+                [0.16 if t.startswith("signal") else 0.1 for t in texts]
+            )
+            return np.clip(base + rng.normal(0, 0.05, len(texts)), 0.0, 1.0)
+
+        return compare_scorers(
+            {"good": good, "weak": weak}, h0, h1, target_pfa=0.05
+        )
+
+    def test_separated_candidates(self):
+        comparison = self.make_comparison()
+        test = comparison.paired_recall()
+        assert test.name_a == "good" and test.name_b == "weak"
+        assert test.unit == "case" and test.n_units == 120
+        assert test.only_a > test.only_b
+        assert test.mcnemar_pvalue is not None
+        assert test.mcnemar_pvalue < 0.05
+        assert test.recall_diff > 0
+        assert test.diff_ci_low <= test.recall_diff <= test.diff_ci_high
+        assert "separated" in test.summary()
+
+    def test_identical_scorers_have_no_discordants(self):
+        rng = np.random.default_rng(11)
+        h0 = {"r": [f"benign {i}" for i in range(300)]}
+        h1 = {"r": [f"signal {i}" for i in range(120)]}
+
+        def scorer(texts):
+            base = np.array(
+                [0.9 if t.startswith("signal") else 0.1 for t in texts]
+            )
+            return np.clip(base + rng.normal(0, 0.05, len(texts)), 0.0, 1.0)
+
+        comparison = compare_scorers(
+            {"one": scorer, "two": scorer}, h0, h1, target_pfa=0.05
+        )
+        test = comparison.paired_recall()
+        assert test.only_a == 0 and test.only_b == 0
+        assert test.mcnemar_pvalue is None
+        assert "nothing to test" in test.summary()
+
+    def test_cluster_unit(self):
+        comparison = self.make_comparison()
+        test = paired_recall_test(
+            comparison.rankings[0].evidence,
+            comparison.rankings[1].evidence,
+            cluster_ids={"r": np.repeat(np.arange(30), 4)},
+            n_bootstrap=500,
+        )
+        assert test.unit == "cluster"
+        assert test.n_units == 30
+
+    def test_cluster_ids_coverage_required(self):
+        comparison = self.make_comparison()
+        with pytest.raises(ValidationError, match="missing"):
+            paired_recall_test(
+                comparison.rankings[0].evidence,
+                comparison.rankings[1].evidence,
+                cluster_ids={},
+            )
+
+    def test_cluster_ids_length_must_match(self):
+        comparison = self.make_comparison()
+        with pytest.raises(ValidationError, match="one id per H1 case"):
+            paired_recall_test(
+                comparison.rankings[0].evidence,
+                comparison.rankings[1].evidence,
+                cluster_ids={"r": np.arange(10)},
+            )
+
+    def test_unpaired_evidences_refuse(self):
+        comparison = self.make_comparison()
+        rng = np.random.default_rng(13)
+        other = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {"r": rng.beta(2, 8, 300)}
+        )
+        with pytest.raises(ValidationError, match="SAME H1"):
+            paired_recall_test(comparison.rankings[0].evidence, other)
+
+    def test_bad_bootstrap_refuses(self):
+        comparison = self.make_comparison()
+        with pytest.raises(ValidationError, match="n_bootstrap"):
+            comparison.paired_recall(n_bootstrap=0)
+
+    def test_single_candidate_refuses(self):
+        rng = np.random.default_rng(17)
+        h0 = {"r": [f"benign {i}" for i in range(300)]}
+        h1 = {"r": [f"signal {i}" for i in range(120)]}
+
+        def scorer(texts):
+            base = np.array(
+                [0.9 if t.startswith("signal") else 0.1 for t in texts]
+            )
+            return np.clip(base + rng.normal(0, 0.05, len(texts)), 0.0, 1.0)
+
+        comparison = compare_scorers({"only": scorer}, h0, h1, target_pfa=0.05)
+        with pytest.raises(ValidationError, match="at least two"):
+            comparison.paired_recall()
+
+class TestScoreContractThreading:
+    """0.6.0: score_semantics + decision_scope thread through the texts API."""
+
+    def test_texts_entry_point_records_fields(self):
+        rng = np.random.default_rng(4)
+        scorers = {"a": lambda t: rng.random(len(t))}
+        evidence = calibrate_from_texts(
+            scorers, {"a": [f"benign {i}" for i in range(300)]},
+            target_pfa=0.05,
+            score_semantics="probability",
+            decision_scope="first_action_original_query",
+        )
+        assert evidence.manifest.routes["a"].score_semantics == "probability"
+        assert evidence.manifest.decision_scope == "first_action_original_query"
+
+    def test_dataset_entry_point_records_fields(self, tmp_path):
+        import json as _json
+
+        rng = np.random.default_rng(5)
+        records = [
+            {"case": f"benign {i}", "label": "ok"} for i in range(300)
+        ] + [
+            {"case": f"bill {i}", "label": "bill"} for i in range(50)
+        ]
+        path = tmp_path / "dataset.json"
+        path.write_text(_json.dumps(records), encoding="utf-8")
+        evidence = calibrate_from_dataset(
+            lambda t: rng.random(len(t)), str(path),
+            route="bills", signal_label="bill", target_pfa=0.05,
+            score_semantics="cosine",
+            decision_scope="first_action",
+        )
+        assert evidence.manifest.routes["bills"].score_semantics == "cosine"
+        assert evidence.manifest.decision_scope == "first_action"
