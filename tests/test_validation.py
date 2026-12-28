@@ -18,6 +18,7 @@ from cfar import (
     calibrate_from_dataset,
     calibrate_from_texts,
     plan_pfa,
+    plan_power,
     validate_from_dataset,
     validate_from_texts,
     validate_pfa,
@@ -938,3 +939,153 @@ class TestSystemValidationFromTexts:
             manifest, scorers, fresh, cluster_ids=ids
         )
         assert report.unit == "cluster" and report.n_units == 20
+
+class TestPlanPower:
+    """0.7.0: verdict-distribution planning (detection, not just certification)."""
+
+    def test_reviewer_anchors(self):
+        plan = plan_power(0.05, 450, rates=[0.08])
+        assert plan.over_budget_from == 33
+        assert plan.conservative_to == 13
+        row = plan.rows[0]
+        assert row.p_over_budget == pytest.approx(0.723290, abs=1e-4)
+        assert row.p_inconclusive == pytest.approx(0.276705, abs=1e-4)
+        plan2 = plan_power(0.05, 1000, rates=[0.08])
+        assert plan2.over_budget_from == 65
+        assert plan2.rows[0].p_over_budget == pytest.approx(0.967693, abs=1e-4)
+
+    def test_distribution_sums_to_one(self):
+        for plan in (plan_power(0.05, 450), plan_power(0.02, 700)):
+            for row in plan.rows:
+                assert row.p_over_budget + row.p_inconclusive + row.p_conservative == pytest.approx(1.0)
+
+    def test_cross_check_direct_summation(self):
+        from scipy.stats import binom
+        plan = plan_power(0.05, 450, rates=[0.08])
+        direct = float(np.sum(binom.pmf(np.arange(33, 451), 450, 0.08)))
+        assert direct == pytest.approx(plan.rows[0].p_over_budget, abs=1e-10)
+
+    def test_false_over_budget_at_target(self):
+        row = plan_power(0.05, 450, rates=[0.05]).rows[0]
+        assert 0.01 < row.p_over_budget < 0.04  # ~2.5% nominal per side
+
+    def test_false_conservative_surfaced(self):
+        plan = plan_power(0.05, 450, rates=[0.06])
+        assert 'safety-critical' in plan.summary()
+
+    def test_default_grid_spans_target(self):
+        plan = plan_power(0.05, 450)
+        rates = [row.true_pfa for row in plan.rows]
+        assert min(rates) < 0.05 < max(rates)
+        assert 0.05 in rates
+
+    def test_convention_is_the_verdict_rule(self):
+        assert 'two-sided' in plan_power(0.05, 450).convention
+        assert 'Clopper-Pearson' in plan_power(0.05, 450).convention
+
+    def test_invalid_inputs_refuse(self):
+        for kwargs in (
+            {'target_pfa': 0.0},
+            {'n': 0},
+            {'n': 10.5},
+            {'confidence': 1.0},
+            {'rates': [0.0]},
+            {'rates': [1.5]},
+            {'rates': 'bad'},
+        ):
+            base = {'target_pfa': 0.05, 'n': 100}
+            base.update(kwargs)
+            with pytest.raises(ValidationError):
+                plan_power(**base)
+
+
+class TestExportReport:
+    def test_self_contained_html(self, tmp_path):
+        manifest = make_manifest()
+        report = validate_pfa(manifest, {ROUTE: h0(seed=99)})
+        out = report.export_report(tmp_path / "report.html")
+        assert out.exists()
+        html = out.read_text(encoding="utf-8")
+        assert html.startswith("<!DOCTYPE html>")
+        assert html.rstrip().endswith("</html>")
+        # self-contained: no external resources of any kind
+        assert "http://" not in html and "https://" not in html
+        assert "src=" not in html and "href=" not in html
+        assert "<script" not in html
+        # the FULL 64-char manifest sha, not the 16-char summary prefix
+        assert manifest.canonical_sha256() in html
+
+    def test_banners_for_each_honesty_state(self, tmp_path):
+        manifest = make_manifest()
+        stored = np.asarray(manifest.routes[ROUTE].h0_sample)
+        contaminated = validate_pfa(manifest, {ROUTE: stored}, allow_overlap=True)
+        html = contaminated.export_report(tmp_path / "c.html").read_text(
+            encoding="utf-8"
+        )
+        assert "CONTAMINATED" in html
+        # no scorer_identity supplied -> unverified
+        assert "IDENTITY UNVERIFIED" in html
+        # identical sample realizes ~target -> limits straddle it
+        assert "INCONCLUSIVE" in html
+
+    def test_clean_report_has_no_banners(self, tmp_path):
+        # text-level validation with matching identity + zero overlap is
+        # the only path to a fully clean report (raw scores can never
+        # verify identity)
+        evidence = calibrate_from_dataset(
+            make_scorer(0.0, 3.5), (
+                [{"case": c, "label": "benign"} for c in benign()]
+                + [{"case": c, "label": "bill"} for c in bills()]
+            ),
+            route=ROUTE, signal_label="bill", target_pfa=0.05,
+            prompt="Is this a bill?",
+            scorer_identity={"model": "m1", "channel": "cosine"},
+        )
+        heldout = [{"case": c, "label": "benign"} for c in benign(offset=10_000)]
+        report = validate_from_dataset(
+            evidence.manifest, make_scorer(0.0, 3.5), heldout,
+            route=ROUTE, signal_label="bill",
+            prompt="Is this a bill?",
+            scorer_identity={"model": "m1", "channel": "cosine"},
+        )
+        assert report.identity_checked is True
+        assert report.contaminated is False
+        html = report.export_report(tmp_path / "clean.html").read_text(
+            encoding="utf-8"
+        )
+        assert "CONTAMINATED" not in html
+        assert "IDENTITY UNVERIFIED" not in html
+
+    def test_footer_disclaims_certificate(self, tmp_path):
+        manifest = make_manifest()
+        report = validate_pfa(manifest, {ROUTE: h0(seed=99)})
+        html = report.export_report(tmp_path / "r.html").read_text(encoding="utf-8")
+        assert "A validation report, not a certificate" in html
+
+    def test_caller_strings_are_escaped(self, tmp_path):
+        evil = "<script>alert(1)</script>"
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(
+            {evil: h0()}
+        ).manifest
+        report = validate_pfa(manifest, {evil: h0(seed=99)})
+        html = report.export_report(tmp_path / "x.html").read_text(encoding="utf-8")
+        assert "<script>" not in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+    def test_system_report_self_contained_with_banners(self, tmp_path):
+        calib = {"a": h0(), "b": h0(seed=3)}
+        manifest = MultiRouteCalibrator(target_pfa=0.05).calibrate(calib).manifest
+        report = validate_system_pfa(
+            manifest, calib, target_system_pfa=0.05, allow_overlap=True
+        )
+        html = report.export_report(tmp_path / "sys.html").read_text(
+            encoding="utf-8"
+        )
+        assert html.startswith("<!DOCTYPE html>")
+        assert "System-level" in html
+        assert "CONTAMINATED" in html
+        assert "IDENTITY UNVERIFIED" in html
+        assert manifest.canonical_sha256() in html
+        assert "http://" not in html and "https://" not in html
+        assert "<script" not in html
+        assert "A validation report, not a certificate" in html

@@ -42,6 +42,7 @@ def main() -> None:
     #    convention cfar verdicts use; the plan labels its convention).
     plan = plan_pfa(0.05)
     print(plan.summary())  # e.g. zero-exceedance minimum: n = 72
+    # print(plan_power(0.05, 450).summary())  # what will I detect?
 
     # 4. Compare candidate scorers at the same budget; paired_recall() is
     #    the decisive test between the top two.
@@ -73,6 +74,7 @@ def main() -> None:
         scorer_identity={"search": {"model": "your-model", "channel": "cosine"}},
     )
     print(report.summary())  # inconclusive != validated; read the verdicts
+    # report.export_report("validation.html")  # self-contained HTML
     system_report = validate_system_from_texts(
         manifest, score_fn, shared_heldout_benign,  # one stream, every route
         # cluster_ids=...,  # declare the unit for sibling/paraphrase queries
@@ -84,6 +86,8 @@ def main() -> None:
     gate = RuntimeGate.from_manifest("manifest.json")
     # decision = gate.decide({"search": 0.91, "calculator": 0.64})
     # print(decision.state, decision.accepted_route)
+    # gate.exceeds("search", 0.91)  # the strict operator: score > gamma
+    # json.dumps(decision.to_dict())  # decision-log half of a JSONL record
     # batch_report = summarize_decisions([gate.decide(s) for s in batch])
     # print(batch_report.summary())
 

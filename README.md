@@ -1,5 +1,7 @@
 # cfar — Constant False Alarm Rate gating for AI systems
 
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/cfar?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/cfar)
+
 `cfar` calibrates and operates decision thresholds for AI systems — agent
 orchestrators, semantic routers, guardrails, binary classifiers. You give
 it the score distribution of your benign traffic and a false-alarm budget;
@@ -215,6 +217,11 @@ gitignored `examples/data/`, like all demo data.
 | Explicit multi-route decision states with a configurable activation policy and joint metrics (coverage, accepted precision, conflict rate) | `RuntimeGate.decide()`, `summarize_decisions` |
 | Paired, cluster-aware scorer comparison: exact McNemar on the discordant units + a bootstrap CI on the recall difference | `paired_recall_test`, `ScorerComparison.paired_recall()` |
 | Score contract + decision scope recorded in the manifest (thresholds are not transferable across score semantics; stateful reuse requires recalibration) | `calibrate(..., score_semantics=, decision_scope=)` |
+| The strict operator everywhere: `score > γ` is the calibrated event, equality is not exceedance; `RuntimeGate.exceeds()` validates route + score before comparing | `cfar.predicate.exceeds`, `RuntimeGate.exceeds()` |
+| Fixed-rule measurement: realized false-alarm + catch rates with exact CP limits, optional verdict taxonomy, cluster units; paired two-rule comparison with separate benign/signal McNemar | `validate_fixed_rule`, `paired_fixed_rules` |
+| Power planning: the whole verdict distribution (`over_budget` / `inconclusive` / `conservative`) at candidate true PFAs, under the two-sided CP convention | `plan_power` |
+| Deterministic manifest diff: threshold/CI deltas, route adds/removes, changed fields, decision flips on reference scores — facts only, no statistical claims | `compare_manifests` |
+| Self-contained HTML validation reports with prominent CONTAMINATED / IDENTITY UNVERIFIED / INCONCLUSIVE banners — a validation report, not a certificate | `ValidationReport.export_report()`, `SystemValidation.export_report()` |
 
 ## How it works
 
@@ -407,11 +414,63 @@ about your evaluation.
 what the scores are (`"normalized_choice"`, `"raw_logodds"`,
 `"cosine"`, ...) per route, and `decision_scope=` records what decision
 they feed (e.g. `"first_action_original_query"`). Thresholds are not
-transferable across semantics {em} normalized choice probabilities are
-dependent and sum to one {em} and a scorer calibrated on the original
+transferable across semantics — normalized choice probabilities are
+dependent and sum to one — and a scorer calibrated on the original
 query is not automatically valid after tool observations or on later
 turns. Recording the contract makes both mistakes checkable at audit
 time.
+
+## The strict operator: `score > γ`, never `>=`
+
+Every comparison in cfar goes through one function —
+`cfar.predicate.exceeds(score, threshold)` — because the calibration
+solved `P(score > γ | H0) ≈ target PFA` and the runtime must answer
+exactly that question. A score **equal** to the threshold is not an
+exceedance: it is inside the budget by definition.
+
+```python
+from cfar import RuntimeGate, exceeds
+
+exceeds(0.75, 0.75)          # False — equality is not exceedance
+gate = RuntimeGate.from_manifest("manifest.json")
+gate.exceeds("bills", 0.83)  # validated route + score, strict >
+```
+
+`RuntimeGate.exceeds(route, score)` validates the route name and the
+score (numeric, bounded) before comparing, so an unknown route or a
+malformed score refuses instead of silently returning `False`.
+
+**Migration note (0.7.0).** Earlier versions compared with `>=` at a few
+sites (harness hit vectors, estimator reference PFAs). Counts and rates
+computed under `>=` are not comparable with strict-`>` counts — wherever
+scores repeat (atoms), the difference is real. Re-derive historical
+numbers you carry forward.
+
+## H0/H1 labeling doctrine
+
+The exact limits are only as honest as the labels. Which side a case
+belongs to depends on what the gate is for — and the two gate families
+have opposite assignments:
+
+| gate family | H0 (benign) | H1 (signal) |
+|---|---|---|
+| block-gate (guardrail: refuse the bad) | legitimate in-scope traffic | harmful cases — near-misses (harmful, benign-looking) are the hard H1 |
+| routing-gate (dispatch: pick a route) | traffic that should NOT take this route, including this route's near-misses | traffic that should take this route |
+
+Three rules that prevent the common self-deceptions:
+
+- **H0 is the deployment distribution.** Calibrate on the traffic mix
+  you will actually serve, at its natural rates — a hand-curated clean
+  lab sample makes the PFA budget a fiction.
+- **Near-misses go where they hurt.** For a block-gate, a near-miss is
+  hard H1, never H0 — parking it in H0 spends alarm budget on cases the
+  gate must catch. For a routing-gate, a near-miss of route R belongs to
+  H0 of R (it should not route there) and H1 of the route it actually
+  belongs to.
+- **Stress sets stay separate.** Adversarial and edge cases at unnatural
+  rates belong in a separate stress evaluation, never mixed into H0/H1
+  — a calibration set must reflect the deployment mixture or the budget
+  is meaningless.
 
 ## Drift monitoring
 
@@ -440,7 +499,7 @@ Three honest caveats:
 ## Planning: how much held-out data?
 
 Certification is a sample-size question before it is a statistics
-question. `plan_pfa` answers it before any data is collected {em} and
+question. `plan_pfa` answers it before any data is collected — and
 stamps the confidence convention on every output, because the
 convention is part of the answer:
 
@@ -455,10 +514,34 @@ plan_pfa(0.05, sided="one")   # -> min n = 59, 14 at n = 450: NOT the
 ```
 
 A plan made one-sided and a verdict read two-sided is a false
-certification {em} which is why the convention is a field on the plan,
+certification — which is why the convention is a field on the plan,
 not a footnote. Planning assumes independent Bernoulli cases and a
 threshold fixed independently of the evaluation scores; clustered or
 sibling queries violate the first assumption (declare the unit, below).
+
+`plan_power` extends planning from "when can I certify?" to "what
+will I detect?": the whole verdict distribution at each candidate true
+PFA — the probability of landing `over_budget`, `inconclusive`, or
+`conservative` — computed under the same two-sided Clopper-Pearson
+convention the verdicts use (cfar has no one-sided verdicts, so there is
+no one-sided power to plan):
+
+```python
+from cfar import plan_power
+
+plan = plan_power(0.05, 450)     # target 5%, 450 held-out cases
+print(plan.summary())
+# over_budget from 33 exceedances; conservative through 13
+# true 8%:  72.3% over_budget, 27.7% inconclusive, 0.0% conservative
+# true 5%:   2.0% over_budget (the machinery's own false-alarm rate)
+```
+
+Read the false-`conservative` column first: it is the probability of
+concluding "safely under budget" when the rule is not — the
+safety-critical error, and the summary says so. At `n = 450` a true-8%
+rule is caught 72% of the time; at `n = 1000`, 97%. If that detection
+profile is too weak, the answer is more held-out data, not a looser
+convention.
 
 ## Held-out validation
 
@@ -518,7 +601,7 @@ methods outright: realized PFA 0.10 (100% `over_budget`) or a vacuous
 
 **Clusters and siblings.** The exact limits assume independent cases.
 Sibling queries (paraphrases, template families, entity-pool reuse)
-correlate within a family, and case-level limits go invalid {em} the
+correlate within a family, and case-level limits go invalid — the
 hash union catches literal reuse, not semantic siblings. Declare the
 independent unit instead: `validate_system_pfa(..., cluster_ids=)`
 aggregates to cluster level (a cluster exceeds when any of its cases
@@ -529,11 +612,11 @@ declared clusters are refused, not silently run.
 ## System-level validation (any-route)
 
 Per-route validation checks each route in isolation; the user
-experiences the **joint event** {em} does any route fire on a benign
+experiences the **joint event** — does any route fire on a benign
 case? `validate_system_pfa` / `validate_system_from_texts` certify
 exactly that. The any-route event is a single per-unit binomial, so the
 exact Clopper-Pearson limits need no cross-route independence
-assumption {em} the dependence structure of the scores is irrelevant to
+assumption — the dependence structure of the scores is irrelevant to
 the count.
 
 ```python
@@ -546,12 +629,76 @@ report = validate_system_from_texts(
 print(report.summary())
 ```
 
-The report carries the **union-bound budget** {em} the sum of per-route
+The report carries the **union-bound budget** — the sum of per-route
 targets, which is the joint budget per-route calibration delivers under
 *any* dependence structure. A system target below that sum is not
 covered by per-route calibration alone, and the summary says so instead
 of implying otherwise. `target_system_pfa=` defaults to the manifest's
 `system_pfa` budget when one was calibrated.
+
+## Validating fixed rules
+
+Not every gate is a calibrated threshold. Keyword filters, blocklists,
+regexes, a vendor's opaque classifier, an LLM JSON-verdict router —
+fixed rules with no score channel. `validate_fixed_rule` gives them the
+same exact-limit measurement without certifying what cannot be
+certified: the realized false-alarm and catch rates with exact
+Clopper-Pearson limits, and — only when you supply `target_pfa=` — the
+same verdict taxonomy as calibrated-gate validation. No threshold is
+produced; nothing is calibrated.
+
+```python
+from cfar import validate_fixed_rule
+
+report = validate_fixed_rule(
+    predictions,   # 0/1 per case: did the rule fire?
+    gold,          # 0/1 per case: is the case signal?
+    target_pfa=0.05,   # optional; omit -> intervals only, no verdicts
+    rule_identity={"name": "blocklist", "version": "3.2"},
+    data_hashes={"benign": h0_hash, "signal": h1_hash},
+)
+print(report.summary())
+report.save("fixed_rule.json")
+```
+
+Refusals, not guesses: abstentions and unknown outcomes (`-1`,
+`"unknown"`) refuse with an error that names the fix — map abstention
+to an explicit binary outcome before validating. Empty benign or signal
+denominators refuse ("a rate over nothing is misleading, not zero").
+`cluster_ids=` switches to cluster units with the same any-aggregation
+as system validation (a cluster fires when any of its cases fired;
+mixed clusters are signal units).
+
+`paired_fixed_rules(a, b, gold)` compares two rules on the same labeled
+data with **two separate** exact McNemar tests — within benign units
+(false-alarm changes) and within signal units (catch changes) — because
+one pooled test would conflate the two. Zero discordants report
+`p = None`: nothing to test, which is not evidence of equality.
+
+## Manifest diffing
+
+`compare_manifests(old, new)` is a deterministic artifact diff — facts
+only: per-route threshold and CI deltas, route additions and removals,
+every changed artifact field (prompt, scorer identity, score semantics,
+estimator, target PFA, sample counts), and both manifest hashes.
+`comparable=False` flags that a change breaks apples-to-apples threshold
+comparison (semantics, scope, estimator, target, route set, prompt, or
+scorer identity changed); the facts are still reported. With
+`reference_scores=` it counts **decision flips** — cases whose
+strict-`>` comparison changes between the two thresholds.
+
+```python
+from cfar import compare_manifests
+
+diff = compare_manifests(old_manifest, new_manifest,
+                         reference_scores={"bills": heldout_scores})
+print(diff.summary())
+```
+
+It deliberately makes no statistical claims: overlapping or
+non-overlapping bootstrap CIs establish nothing about "recalibration
+noise" or operational distinguishability — a CI comparison is not a
+test. Operational impact needs fresh paired validation on fresh data.
 
 ## Multi-route decisions
 
@@ -565,8 +712,8 @@ its explicit states instead of an implicit argmax:
 | `wrong_accept` | exactly one route activates and it is the wrong one |
 | `abstain_zero` | no route activates |
 | `abstain_multiple` | multiple routes activate and the policy abstains (`exactly_one`), or the top score is tied (`top_one`) |
-| `uncalibrated_route` | a relevant route lacks a valid calibrated threshold (unknown route scored, calibrated route unscored, invalid score) {em} the decision cannot be certified |
-| `invalid_identity` | the deployed scorer failed `verify_identity` {em} the thresholds do not apply to this call |
+| `uncalibrated_route` | a relevant route lacks a valid calibrated threshold (unknown route scored, calibrated route unscored, invalid score) — the decision cannot be certified |
+| `invalid_identity` | the deployed scorer failed `verify_identity` — the thresholds do not apply to this call |
 
 ```python
 from cfar import RuntimeGate, summarize_decisions
@@ -578,11 +725,71 @@ report = summarize_decisions(decisions)
 print(report.summary())  # coverage, accepted precision, conflict rate
 ```
 
-Under the default `exactly_one` policy, multiple activations abstain {em}
+Under the default `exactly_one` policy, multiple activations abstain —
 never false-execute; `top_one` resolves to the highest score (a tie at
 the top abstains). Abstention is a decision, not a failure:
 `uncalibrated_route` and `invalid_identity` mark decisions the
-calibration cannot certify {em} count them, do not route around them.
+calibration cannot certify — count them, do not route around them.
+
+## CI: gate-regression evidence
+
+A frozen labeled set plus `validate_pfa` in CI turns threshold
+regressions into failing builds. The policy that keeps it honest:
+
+- **`over_budget` fails the build.** The gate is over its alarm budget
+  on the frozen set — a regression, whatever caused it.
+- **`inconclusive` fails the build unless a waiver is on file** — and a
+  waiver is per-release, has a named owner, and expires. A standing
+  "inconclusive is fine" exception is how a gate silently stops being
+  checked.
+- **The frozen set is regression evidence, not confirmatory
+  validation.** Its cases are known to the team, it goes stale, and
+  passing it says "no regression since the last green build" — never
+  "validated for deployment". Confirmatory validation runs on fresh
+  held-out data, per release.
+
+## Boot-time verification and the fail policy
+
+At boot, before serving traffic: load the manifest, run
+`manifest.verify_identity(...)` against the scorer you are about to
+deploy, and fail fast on mismatch — a threshold married to a different
+scorer is a silent miscalibration, the worst kind. What "failure"
+means for the surrounding system is a policy decision, keyed to the
+gate's `decision_scope`:
+
+| gate role | gate/scorer infrastructure failure | identity mismatch |
+|---|---|---|
+| optimization gate (routing, dispatch, ranking) | fail-open: proceed without the gate, log the bypass | fail fast — recalibrate before serving |
+| guardrail (block-gate, safety) | fail-closed: refuse the action the gate protects | fail fast — recalibrate before serving |
+
+Fail-open is a logged, deliberate policy with a reason in the decision
+log — never a silent fallback. A guardrail that fail-opens is absent;
+if the deployment cannot tolerate fail-closed, that is a fact to state
+in the design, not a default to discover in an incident.
+
+## Decision logging
+
+`RouteDecision.to_dict()` is the decision half of a production log
+record; the record needs more. One JSON object per line (JSONL):
+
+```json
+{"schema_version": "1.0", "cfar_version": "0.7.0",
+ "manifest_sha256": "…64 hex…", "case_id": "sha256:…", "ts": "…UTC ISO-8601…",
+ "scores": {"bills": 0.83, "search": 0.12},
+ "decision": {"state": "correct_accept", "accepted_route": "bills",
+              "triggered_routes": ["bills"], "policy": "exactly_one",
+              "true_route": null},
+ "identity_verified": true, "fail_open_reason": null}
+```
+
+- **schema + cfar versions first** — the log must outlive the code that
+  wrote it.
+- **the manifest SHA-256 binds every line to the exact calibration** —
+  a log line without it cannot be audited against anything.
+- **pseudonymous case id** (a hash), never raw text — logs are copied,
+  grepped, and shipped; they are not the place for user content.
+- **identity result and fail-open reason** — when the gate was bypassed,
+  the log must say so, with the reason.
 
 ## Why not hand-tuned thresholds
 
@@ -604,15 +811,15 @@ the left column; everything in the right column remains yours:
 
 | cfar guarantees (given the inputs) | remains the operator's job |
 |---|---|
-| exact Clopper-Pearson limits and verdicts on frozen thresholds over fresh held-out cases | the held-out cases being actually fresh {em} semantic disjointness; hash checks catch literal reuse, not paraphrase families |
+| exact Clopper-Pearson limits and verdicts on frozen thresholds over fresh held-out cases | the held-out cases being actually fresh — semantic disjointness; hash checks catch literal reuse, not paraphrase families |
 | refusal of calibration/evaluation overlap (manifest-wide hash union) | defining the independent unit (case vs cluster) and declaring `cluster_ids=` |
-| per-route and joint (any-route) false-alarm certification at the declared unit | safety screening before tool execution {em} route acceptance is not permission to run a tool |
+| per-route and joint (any-route) false-alarm certification at the declared unit | safety screening before tool execution — route acceptance is not permission to run a tool |
 | identity binding of model / prompt / adapter / dataset / cfar-version to the threshold | everything downstream of the gate: argument correctness, planning, tool execution, end-to-end task success |
 | honest failure: degenerate inputs refuse; `inconclusive` is not validation | not over-reading a verdict on data that violates its assumptions |
 
 A calibrated first-action router does not establish argument
 correctness, safe tool execution, good planning, or end-to-end task
-success. Keep those claims separate {em} and measure the gate's marginal
+success. Keep those claims separate — and measure the gate's marginal
 value against your baselines before adding it to the stack.
 
 ## What cfar is not

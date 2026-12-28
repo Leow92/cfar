@@ -201,3 +201,62 @@ class TestDecisionAuditTrail:
         d = gate.decide({"a": 0.999, "b": 0.99}, policy="top_one")
         assert isinstance(d, RouteDecision)
         assert d.policy == "top_one"
+
+
+class TestToDict:
+    def test_route_decision_to_dict(self, gate: RuntimeGate) -> None:
+        d = gate.decide({"a": 0.999, "b": low(gate)}, true_route="a")
+        assert isinstance(d, RouteDecision)
+        raw = d.to_dict()
+        assert raw == {
+            "state": "correct_accept",
+            "accepted_route": "a",
+            "triggered_routes": ["a"],
+            "policy": "exactly_one",
+            "true_route": "a",
+        }
+        # triggered_routes is a tuple on the object, a list in the dict
+        assert isinstance(d.triggered_routes, tuple)
+        assert isinstance(raw["triggered_routes"], list)
+
+    def test_route_decision_to_dict_abstain(self, gate: RuntimeGate) -> None:
+        d = gate.decide({"a": 0.999, "b": 0.999}, true_route="a")
+        raw = d.to_dict()
+        assert raw["state"] == "abstain_multiple"
+        assert raw["accepted_route"] is None
+        # triggered routes are reported even for abstaining decisions
+        assert set(raw["triggered_routes"]) == {"a", "b"}
+        assert raw["true_route"] == "a"
+
+    def test_decision_to_dict_is_json_ready(self, gate: RuntimeGate) -> None:
+        import json
+
+        d = gate.decide({"a": 0.999, "b": low(gate)}, true_route="a")
+        text = json.dumps({"decision": d.to_dict()})
+        assert json.loads(text)["decision"]["state"] == "correct_accept"
+
+    def test_report_to_dict_round_trip(self, gate: RuntimeGate) -> None:
+        import json
+
+        decisions = [
+            gate.decide({"a": 0.999, "b": low(gate)}, true_route="a"),
+            gate.decide({"a": 0.999, "b": 0.999}, true_route="a"),
+            gate.decide({"a": low(gate), "b": low(gate)}, true_route="a"),
+        ]
+        report = summarize_decisions(decisions)
+        raw = report.to_dict()
+        assert raw["n"] == 3
+        assert raw["graded"] is True
+        assert raw["counts"] == {
+            "correct_accept": 1,
+            "abstain_multiple": 1,
+            "abstain_zero": 1,
+        }
+        assert raw["coverage"] == pytest.approx(1 / 3)
+        assert raw["accepted_precision"] == pytest.approx(1.0)
+        assert raw["wrong_acceptance_rate"] == pytest.approx(0.0)
+        assert raw["abstention_rate"] == pytest.approx(2 / 3)
+        assert raw["conflict_rate"] == pytest.approx(1 / 3)
+        assert raw["zero_activation_rate"] == pytest.approx(1 / 3)
+        # JSON-ready end to end
+        json.dumps(raw)
